@@ -125,6 +125,28 @@ def crear_pdf(paginas: list) -> bytes:
     return datos
 
 
+SELLO_FIRMA = ("Firmado digitalmente por: GARCIA PEREZ Juan Carlos FAU 20131370998 soft "
+               "Motivo: Doy V° B° Fecha: 10.12.2026 10:00:00 -05:00")
+TEXTO_BASES = ("CAPÍTULO III REQUISITOS DE CALIFICACIÓN. El postor debe acreditar experiencia en obras similares "
+               "por un monto facturado acumulado equivalente a una vez el valor referencial. ") * 4
+
+
+def crear_pdf_escaneado(paginas: list, sello: str = "") -> bytes:
+    """PDF como el de un escáner: cada página es SOLO una imagen (el texto está rasterizado, sin capa
+    de texto). `sello`: texto digital opcional por página, como el sello de firma digital del SEACE."""
+    origen = pymupdf.open(stream=crear_pdf(paginas), filetype="pdf")
+    doc = pymupdf.open()
+    for pagina in origen:
+        nueva = doc.new_page(width=pagina.rect.width, height=pagina.rect.height)
+        nueva.insert_image(nueva.rect, pixmap=pagina.get_pixmap(dpi=72))
+        if sello:
+            nueva.insert_text((30, nueva.rect.height - 20), sello, fontsize=5)
+    origen.close()
+    datos = doc.tobytes(deflate=True)
+    doc.close()
+    return datos
+
+
 # --------------------------------------------------------------------------- cliente Anthropic falso
 def mensaje(texto, stop="end_turn"):
     return SimpleNamespace(content=[SimpleNamespace(type="thinking", thinking=""), SimpleNamespace(type="text", text=texto)],
@@ -389,6 +411,38 @@ class TestExtraccionPDF(unittest.TestCase):
         datos = doc.tobytes(encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="u1", owner_pw="o1")
         with self.assertRaisesRegex(lector_pdf.ErrorPDF, "contraseña"):
             lector_pdf.extraer_texto(datos)
+
+    # ---- aduana pre-cobro: texto extraíble real
+    def test_escaneo_de_prueba_es_realista(self):
+        with pymupdf.open(stream=crear_pdf_escaneado([TEXTO_BASES] * 2), filetype="pdf") as doc:
+            for pagina in doc:
+                self.assertTrue(pagina.get_images(), "cada página debe ser una imagen")
+                self.assertEqual(pagina.get_text("text").strip(), "", "sin capa de texto")
+
+    def test_aduana_rechaza_escaneado(self):
+        with self.assertRaisesRegex(lector_pdf.ErrorPDFSinTexto, "OCR"):
+            lector_pdf.validar_texto_extraible(crear_pdf_escaneado([TEXTO_BASES] * 3))
+
+    def test_aduana_rechaza_escaneado_con_sello_de_firma(self):
+        # El sello de firma digital es texto real (~90 caracteres por página) pero el contenido es imagen
+        datos = crear_pdf_escaneado([TEXTO_BASES] * 6, sello=SELLO_FIRMA)
+        self.assertGreater(lector_pdf.extraer_texto(datos).alfanumericos, lector_pdf.MIN_ALFANUM_TOTAL)
+        with self.assertRaisesRegex(lector_pdf.ErrorPDFSinTexto, r"escaneado.*0 de 6 páginas con texto"):
+            lector_pdf.validar_texto_extraible(datos)
+
+    def test_aduana_rechaza_texto_casi_vacio(self):
+        with self.assertRaises(lector_pdf.ErrorPDFSinTexto):
+            lector_pdf.validar_texto_extraible(crear_pdf(["Cronograma del procedimiento de selección"] * 3))
+
+    def test_aduana_acepta_bases_digitales(self):
+        t = lector_pdf.validar_texto_extraible(crear_pdf([TEXTO_BASES] * 3))
+        self.assertEqual((t.paginas_incluidas, t.paginas_sin_texto), (3, 0))
+        self.assertGreater(t.alfanumericos, 900)
+        self.assertEqual(lector_pdf.contar_alfanumericos("[PÁGINA 12]\nÑandú 2026 ¿?"), 9)
+
+    def test_aduana_acepta_escaneo_parcial_y_lo_informa(self):
+        t = lector_pdf.validar_texto_extraible(crear_pdf([TEXTO_BASES, TEXTO_BASES, TEXTO_BASES, ""]))
+        self.assertEqual(t.paginas_sin_texto, 1)
 
 
 # =========================================================================== 5. cerebro IA (cliente falso)
@@ -670,6 +724,51 @@ class TestIntegracionServicios(unittest.TestCase):
         self.assertEqual(self.saldo(), s0 - 3)
         log = (config.CARPETA_LOGS / "panel.log").read_text(encoding="utf-8") if (config.CARPETA_LOGS / "panel.log").exists() else ""
         self.assertNotIn("Mamani Condori", log, "los nombres a ocultar nunca van al log")
+
+    # ---- aduana pre-cobro: un PDF escaneado nunca genera asiento en el libro mayor
+    def test_8e_pdf_escaneado_subido_no_cobra(self):
+        escaneado = crear_pdf_escaneado([TEXTO_BASES] * 4, sello=SELLO_FIRMA)
+        s0 = self.saldo()
+        movimientos = len(database.movimientos_de_cliente(self.con, self.cid))
+        for modo_real in (False, True):
+            if modo_real:
+                self.modo_real()
+            for tipo in ("ANALISIS_BASES", "BORRADOR_WORD"):
+                with self.subTest(modo_real=modo_real, tipo=tipo), \
+                        self.assertRaisesRegex(servicios.ServicioError, r"escaneado.*No se cobró ningún crédito"):
+                    servicios.ejecutar_servicio(self.con, self.cid, "ocds-test-1", tipo, pdf_bases=escaneado)
+        self.assertEqual(self.saldo(), s0, "el saldo del cliente queda intacto")
+        self.assertEqual(len(database.movimientos_de_cliente(self.con, self.cid)), movimientos,
+                         "no se crea ningún movimiento (ni cobro ni reembolso)")
+        self.assertEqual(self.cliente.llamadas, [], "no se gasta API")
+        self.assertEqual(self.descargas, 0)
+        self.assertIsNone(database.obtener_analisis_por_hash(self.con, hashlib.sha256(escaneado).hexdigest()))
+        self.assertTrue(creditos.verificar_cuadre(self.cid, con=self.con)["cuadra"])
+
+    def test_8f_descarga_escaneada_no_cobra(self):
+        self.modo_real()
+        escaneado = crear_pdf_escaneado([TEXTO_BASES] * 3)
+
+        def descarga_escaneada(url, **kw):
+            self.descargas += 1
+            return lector_pdf.PDFDescargado(escaneado, hashlib.sha256(escaneado).hexdigest(), url)
+
+        servicios.lector_pdf.descargar_pdf = descarga_escaneada
+        s0 = self.saldo()
+        movimientos = len(database.movimientos_de_cliente(self.con, self.cid))
+        with self.assertRaisesRegex(servicios.ServicioError, r"escaneado.*No se cobró"):
+            servicios.ejecutar_servicio(self.con, self.cid, "ocds-test-2", "ANALISIS_BASES")
+        self.assertEqual(self.descargas, 1)
+        self.assertEqual(self.saldo(), s0)
+        self.assertEqual(len(database.movimientos_de_cliente(self.con, self.cid)), movimientos)
+        self.assertEqual(self.cliente.llamadas, [])
+
+    def test_8g_escaneo_parcial_cobra_y_avisa(self):
+        parcial = crear_pdf([TEXTO_BASES, TEXTO_BASES, TEXTO_BASES, ""])
+        s0 = self.saldo()
+        r = servicios.ejecutar_servicio(self.con, self.cid, "ocds-test-1", "ANALISIS_BASES", pdf_bases=parcial)
+        self.assertTrue(any("1 de 4 página(s)" in a for a in r.avisos), r.avisos)
+        self.assertEqual(self.saldo(), s0 - 1)
 
     def test_99_libro_mayor_cuadra(self):
         cuadre = creditos.verificar_cuadre(self.cid, con=self.con)

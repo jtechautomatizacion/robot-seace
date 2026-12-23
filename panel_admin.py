@@ -402,7 +402,8 @@ def seccion_bases_manual(con, lic):
     with st.expander("📎 Bases PDF (subida manual)", expanded=True):
         st.caption("El SEACE suele bloquear la descarga automática (HTTP 403). Descarga las bases desde el SEACE "
                    "con tu navegador y súbelas aquí: se verifican (firma %PDF-, máx. 50 MB, SHA-256) y se analizan "
-                   "con el mismo flujo seguro y caché. Si no subes nada, se intentará la descarga automática.")
+                   "con el mismo flujo seguro y caché. Si no subes nada, se intentará la descarga automática. "
+                   "Debe ser el PDF digital (con texto): un escaneo en imagen se rechaza sin cobrar.")
         doc = servicios.documento_bases(con, lic["id"])
         if doc and servicios.url_segura(doc["url"]):
             st.link_button(f"Abrir en el SEACE: {doc['titulo'][:60]}", doc["url"])

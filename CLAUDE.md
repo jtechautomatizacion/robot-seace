@@ -27,7 +27,7 @@ Sistema de monitoreo y análisis de licitaciones del SEACE (Perú, Ley N° 32069
 | `utilidades.py` | Hora de Lima, `logs/panel.log`, exportación CSV/Excel sin inyección de fórmulas |
 | `servicios.py` | Cruces, ejecución del recolector, servicios con crédito (cobro → producción → reembolso si falla), Word |
 | `panel_admin.py` | Solo interfaz (4 módulos). Sin lógica de negocio ni SQL de escritura |
-| `lector_pdf.py` | Descarga blindada de bases (https, dominios permitidos, 45 s, 50 MB, SHA-256), `cargar_pdf_manual` (mismas verificaciones para PDFs subidos) y extracción `[PÁGINA N]` |
+| `lector_pdf.py` | Descarga blindada de bases (https, dominios permitidos, 45 s, 50 MB, SHA-256), `cargar_pdf_manual` (mismas verificaciones para PDFs subidos), extracción `[PÁGINA N]` y aduana `validar_texto_extraible` (rechaza escaneos sin texto antes de cobrar) |
 | `privacidad_pii.py` | Anonimización local de CVs (Ley N° 29733), `nombres_a_ocultar` + `separar_nombres`, verificación fail-closed `verificar_sin_pii` |
 | `cerebro_ia.py` | Prompts, esquemas JSON, validación local, `analizar_bases_pdf`, `generar_borrador_propuesta` |
 
@@ -54,7 +54,10 @@ Además:
 - Sin secretos en el código: todo por `config.secreto()`; `.env`, `*.db`, `logs/`, `borradores_clientes/*`
   y `cvs_privados/*` están en `.gitignore`.
 - Toda ruta de archivo se valida con `config.ruta_dentro_de()` / `archivos.ruta_en_carpeta_cliente()`.
-- Validar antes de cobrar; si algo falla después del cobro, `ejecutar_servicio` reembolsa automáticamente.
+- Validar antes de cobrar (incluida la aduana de texto del PDF); si algo falla después del cobro,
+  `ejecutar_servicio` reembolsa automáticamente. Todo rechazo previsible va antes del cobro: un reembolso
+  también deja asientos en el libro mayor.
+- Diagrama de capas, aduanas de seguridad y plan de evolución (PostgreSQL, workers de alertas): `ARQUITECTURA.md`.
 - Errores internos al log con código de referencia; al operador, mensajes limpios.
 - No enviar `temperature`, `top_p` ni `top_k` a Claude: la API `2026-10-21` los rechaza (400).
 
@@ -72,9 +75,14 @@ El PDF se obtiene **antes de cobrar** (`servicios._preparar_bases_reales`), en e
 3. Si la descarga falla (403, timeout…) y la licitación **ya tiene un análisis real**, se reutiliza y se
    devuelve un aviso (`ResultadoServicio.avisos`, se muestra con `st.warning`).
 4. Si no hay PDF ni análisis real: `ServicioError` pidiendo la subida manual, **sin movimiento en el libro mayor**.
+5. **Aduana de texto** (`servicios._aduana_texto` → `lector_pdf.validar_texto_extraible`, en modo real y simulado):
+   exige ≥ 300 caracteres alfanuméricos útiles (sin contar `[PÁGINA N]`) y que ≥ 25 % de las páginas tengan
+   ≥ 200 (el sello «Firmado digitalmente por…» de un escaneo no cuenta como texto). Si no, `ErrorPDFSinTexto` →
+   `ServicioError` «… No se cobró ningún crédito.», **sin asiento en el libro mayor**. Un escaneo parcial pasa con
+   aviso. Un PDF cuyo SHA-256 ya tiene análisis real no se vuelve a validar. No se hace OCR.
 
 Después: cobro → si ya hay análisis real con ese SHA-256 (de cualquier licitación), se reutiliza (se cobra,
-no se gasta API) → `extraer_texto` (≤180 000 caracteres) → `cerebro_ia.analizar_bases_pdf_con_uso` →
+no se gasta API) → texto ya extraído y validado en la aduana (≤180 000 caracteres) → `cerebro_ia.analizar_bases_pdf_con_uso` →
 `analisis_bases_cache` (`licitacion_id` + `hash_pdf`, `_metadatos.origen` = subida manual / descarga
 automática) → Word. Cualquier fallo tras el cobro reembolsa.
 
@@ -93,7 +101,7 @@ streamlit run panel_admin.py        # requiere ADMIN_PANEL_PASSWORD (>= 12 carac
 python recolector.py --paginas 5    # actualiza licitaciones
 python prueba_creditos.py           # libro mayor, triggers y concurrencia (base temporal)
 python prueba_panel.py              # panel de punta a punta con AppTest (entorno aislado; simula la subida de bases y el 403)
-python prueba_ia.py                 # PII y nombres, esquemas, descarga/subida, extracción, flujo híbrido e IA con cliente falso (sin gastar API)
+python prueba_ia.py                 # PII y nombres, esquemas, descarga/subida, extracción, aduana de escaneos, flujo híbrido e IA con cliente falso (sin gastar API)
 ```
 
 Las pruebas usan bases y carpetas temporales: nunca crear clientes de prueba en `seace.db`

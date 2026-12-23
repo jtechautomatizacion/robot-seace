@@ -1,12 +1,13 @@
 """servicios.py - Lógica de negocio del panel (sin Streamlit): cruces, recolector y servicios con crédito.
 
 Flujo de un servicio con costo (ejecutar_servicio):
-    1. Validaciones previas (licitación, bases, IA disponible) ANTES de cobrar.
+    1. Validaciones previas ANTES de cobrar: licitación, bases, IA disponible, PDF (subido o descargado)
+       y aduana de texto (_aduana_texto): un PDF escaneado sin texto se rechaza sin asiento en el libro.
     2. consumir_creditos()  -> si no alcanza, SaldoInsuficienteError y no se hace nada.
     3. Obtener análisis + generar .docx + registrar entregable:
        - MOCK_IA=true: análisis simulado con prefijo MOCK: (nunca pisa un análisis real).
-       - IA real: descarga blindada del PDF (lector_pdf) -> SHA-256 -> si ese hash ya fue analizado se
-         reutiliza sin gastar API -> si no, extracción + Claude (cerebro_ia). Los CVs del cliente se
+       - IA real: SHA-256 del PDF -> si ese hash ya fue analizado se reutiliza sin gastar API -> si no,
+         el texto ya validado en el paso 1 va a Claude (cerebro_ia). Los CVs del cliente se
          anonimizan en local (privacidad_pii) antes de salir hacia la API.
     4. Si el paso 3 falla por cualquier motivo: se borra el archivo parcial y se ejecuta
        reembolsar_creditos() automáticamente.
@@ -273,9 +274,28 @@ def _preparar_bases_reales(con, lic, pdf_manual):
                       f"{a_lima(guardado['fecha_analisis'])}. Si hubo bases integradas nuevas, súbelas manualmente.")
 
 
-def _obtener_analisis(con, lic, pdf=None) -> tuple:
+def _aduana_texto(con, pdf, avisos: list):
+    """Aduana pre-cobro: el PDF de bases debe tener texto real (no un escaneo en imagen).
+
+    Se ejecuta ANTES de creditos.consumir_creditos: si el PDF no sirve, no hay asiento en el libro
+    mayor. Un PDF cuyo SHA-256 ya tiene análisis real se da por válido (ya pasó la aduana) y no se
+    vuelve a extraer. Devuelve el TextoPDF (o None) para que _obtener_analisis no extraiga dos veces."""
+    if pdf is None or database.obtener_analisis_por_hash(con, pdf.sha256) is not None:
+        return None
+    try:
+        texto = lector_pdf.validar_texto_extraible(pdf.datos)
+    except lector_pdf.ErrorPDF as e:
+        raise ServicioError(f"PDF de bases rechazado: {e} No se cobró ningún crédito.") from None
+    if texto.paginas_sin_texto:
+        avisos.append(f"{texto.paginas_sin_texto} de {texto.paginas_incluidas} página(s) de las bases no tienen "
+                      "texto extraíble (posible escaneo parcial): su contenido no se analizó. Revísalas a mano.")
+    return texto
+
+
+def _obtener_analisis(con, lic, pdf=None, texto=None) -> tuple:
     """Devuelve (análisis, desde_cache, simulado). Nunca mezcla caché MOCK: con análisis reales.
-    En modo real, `pdf` viene de _preparar_bases_reales (None = usar el análisis real guardado)."""
+    En modo real, `pdf` viene de _preparar_bases_reales (None = usar el análisis real guardado) y
+    `texto` de _aduana_texto (ya validado antes de cobrar)."""
     if config.ia_simulada():
         fila = con.execute("SELECT * FROM analisis_bases_cache WHERE licitacion_id = ?", (lic["id"],)).fetchone()
         if fila is not None and fila["hash_pdf"].startswith(PREFIJO_MOCK):
@@ -296,7 +316,8 @@ def _obtener_analisis(con, lic, pdf=None) -> tuple:
         if fila["licitacion_id"] != lic["id"]:
             database.guardar_analisis_cache(con, lic["id"], pdf.sha256, json.loads(fila["resumen_json"]), 0)
         return json.loads(fila["resumen_json"]), True, False
-    texto = lector_pdf.extraer_texto(pdf.datos)
+    if texto is None:  # defensa: _aduana_texto ya lo extrajo y validó antes de cobrar
+        texto = lector_pdf.validar_texto_extraible(pdf.datos)
     analisis, tokens = cerebro_ia.analizar_bases_pdf_con_uso(texto.texto, paginas_total=texto.paginas_total)
     manual = pdf.url_final == lector_pdf.ORIGEN_MANUAL
     analisis["_metadatos"] = {"simulado": False, "modelo": config.modelo_claude(),
@@ -531,6 +552,8 @@ def ejecutar_servicio(con, cliente_id: int, licitacion_id: str, tipo: str, *, pd
         pdf, aviso = _preparar_bases_reales(con, lic, pdf_manual)  # antes de cobrar: un 403 no genera cobro
         if aviso:
             avisos.append(aviso)
+    # Aduana de texto (ambos modos): un PDF escaneado se rechaza aquí, sin asiento en el libro mayor
+    texto_bases = _aduana_texto(con, pdf if pdf is not None else pdf_manual, avisos)
 
     # ---- 2. Cobro (atómico; lanza SaldoInsuficienteError sin efectos)
     saldo = creditos.consumir_creditos(cliente_id, costo, f"{NOMBRES[tipo]} - {lic['titulo']}", lic["id"], con=con)
@@ -538,7 +561,7 @@ def ejecutar_servicio(con, cliente_id: int, licitacion_id: str, tipo: str, *, pd
     # ---- 3. Producción del entregable; ante cualquier fallo, reembolso automático
     ruta = None
     try:
-        analisis, desde_cache, simulado = _obtener_analisis(con, lic, pdf)
+        analisis, desde_cache, simulado = _obtener_analisis(con, lic, pdf, texto_bases)
         borrador = None
         if tipo == "BORRADOR_WORD":
             texto_cvs, n_cvs, n_ocultos = _cvs_anonimizados(cliente_id, nombres_a_ocultar)

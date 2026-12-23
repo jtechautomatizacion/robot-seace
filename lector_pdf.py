@@ -9,6 +9,9 @@ Descarga (descargar_pdf):
 Extracción (extraer_texto):
     * texto página por página con marcador [PÁGINA N] para trazabilidad;
     * elimina caracteres nulos/de control y recorta a 180 000 caracteres, informando el truncado.
+Aduana pre-cobro (validar_texto_extraible):
+    * exige texto real (caracteres alfanuméricos útiles, sin contar marcadores): un PDF escaneado como
+      imagen se rechaza con ErrorPDFSinTexto ANTES de cobrar, sin asiento en el libro mayor.
 
 Todo PDF externo es ENTRADA NO CONFIABLE: su texto solo se entrega a la IA como datos pasivos
 (ver cerebro_ia.py), nunca como instrucciones.
@@ -30,6 +33,14 @@ MAX_CARACTERES = 180_000
 MAX_PAGINAS = 2000
 CABECERAS = {"User-Agent": "Mozilla/5.0", "Accept": "application/pdf,*/*;q=0.8"}
 
+# Aduana de texto extraíble. Una página de bases real tiene 1 500–3 000 caracteres alfanuméricos.
+# Umbral por página de 200: los escaneos del SEACE suelen llevar el sello de firma digital como texto
+# («Firmado digitalmente por … FAU … Motivo: Doy V° B° Fecha: …», ~90 caracteres) y no deben pasar por
+# documentos con texto.
+MIN_ALFANUM_TOTAL = 300
+MIN_ALFANUM_PAGINA_CON_TEXTO = 200
+MIN_PROPORCION_PAGINAS_CON_TEXTO = 0.25
+
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
@@ -39,6 +50,10 @@ class ErrorDescarga(Exception):
 
 class ErrorPDF(Exception):
     """PDF inválido, protegido o sin texto. Mensaje apto para el operador."""
+
+
+class ErrorPDFSinTexto(ErrorPDF):
+    """PDF legible pero sin texto útil (escaneado como imagen). Se detecta antes de cobrar."""
 
 
 @dataclass
@@ -54,10 +69,19 @@ class TextoPDF:
     paginas_total: int
     paginas_incluidas: int
     truncado: bool
+    alfanumericos_por_pagina: tuple = ()  # de las páginas incluidas, sin marcadores [PÁGINA N]
 
     @property
     def caracteres(self) -> int:
         return len(self.texto)
+
+    @property
+    def alfanumericos(self) -> int:
+        return sum(self.alfanumericos_por_pagina)
+
+    @property
+    def paginas_sin_texto(self) -> int:
+        return sum(1 for n in self.alfanumericos_por_pagina if n < MIN_ALFANUM_PAGINA_CON_TEXTO)
 
 
 # =========================================================================== descarga
@@ -151,6 +175,11 @@ def _limpiar(texto: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", texto).strip()
 
 
+def contar_alfanumericos(texto: str) -> int:
+    """Caracteres alfanuméricos útiles (letras con tilde incluidas), sin contar marcadores [PÁGINA N]."""
+    return sum(1 for c in re.sub(r"\[PÁGINA \d+\]", "", texto or "") if c.isalnum())
+
+
 def extraer_texto(datos: bytes, *, max_caracteres: int = MAX_CARACTERES, max_paginas: int = MAX_PAGINAS) -> TextoPDF:
     """Texto con marcadores [PÁGINA N]. Si excede `max_caracteres` se recorta y se indica al final."""
     import pymupdf  # import diferido: solo se necesita en modo IA real
@@ -166,27 +195,49 @@ def extraer_texto(datos: bytes, *, max_caracteres: int = MAX_CARACTERES, max_pag
         total = doc.page_count
         if total == 0:
             raise ErrorPDF("El PDF no tiene páginas.")
-        partes, usados, incluidas, truncado = [], 0, 0, False
+        partes, usados, incluidas, truncado, por_pagina = [], 0, 0, False, []
         for indice in range(total):
             if indice >= max_paginas:
                 truncado = True
                 break
-            bloque = f"[PÁGINA {indice + 1}]\n{_limpiar(doc[indice].get_text('text'))}\n\n"
+            contenido = _limpiar(doc[indice].get_text('text'))
+            bloque = f"[PÁGINA {indice + 1}]\n{contenido}\n\n"
             if usados + len(bloque) > max_caracteres:
                 restante = max_caracteres - usados
                 if restante > 500:  # se incluye la parte inicial de la página que no entra completa
                     partes.append(bloque[:restante])
+                    por_pagina.append(contar_alfanumericos(bloque[:restante]))
                     incluidas += 1
                 truncado = True
                 break
             partes.append(bloque)
+            por_pagina.append(contar_alfanumericos(contenido))
             usados += len(bloque)
             incluidas += 1
 
     texto = "".join(partes).rstrip()
     if len(re.sub(r"\[PÁGINA \d+\]|\s", "", texto)) < 50:
-        raise ErrorPDF("El PDF no tiene texto extraíble (probablemente escaneado; requiere OCR).")
+        raise ErrorPDFSinTexto("El PDF no tiene texto extraíble (probablemente escaneado; requiere OCR).")
     if truncado:
         texto += (f"\n\n[TEXTO TRUNCADO: se incluyeron {incluidas} de {total} páginas "
                   f"({len(texto):,} caracteres). Los requisitos de las páginas restantes no fueron analizados.]")
-    return TextoPDF(texto, total, incluidas, truncado)
+    return TextoPDF(texto, total, incluidas, truncado, tuple(por_pagina))
+
+
+def validar_texto_extraible(datos: bytes, *, min_total: int = MIN_ALFANUM_TOTAL,
+                            min_proporcion: float = MIN_PROPORCION_PAGINAS_CON_TEXTO) -> TextoPDF:
+    """Aduana pre-cobro: extrae el texto y exige que sea real, no un escaneo en imagen.
+
+    Rechaza (ErrorPDFSinTexto) si hay menos de `min_total` caracteres alfanuméricos útiles o si menos de
+    `min_proporcion` de las páginas analizadas superan MIN_ALFANUM_PAGINA_CON_TEXTO (escaneo con solo
+    sellos de firma digital o una carátula digital). Devuelve el TextoPDF para no extraer dos veces.
+    Propaga ErrorPDF (dañado, contraseña, sin páginas). No toca la base ni el libro mayor."""
+    texto = extraer_texto(datos)
+    paginas = max(texto.paginas_incluidas, 1)
+    con_texto = paginas - texto.paginas_sin_texto
+    if texto.alfanumericos < min_total or con_texto / paginas < min_proporcion:
+        raise ErrorPDFSinTexto(
+            f"El PDF no tiene texto extraíble suficiente: parece escaneado como imagen "
+            f"({texto.alfanumericos:,} caracteres útiles; {con_texto} de {paginas} páginas con texto). "
+            "Descarga del SEACE la versión digital de las bases o usa un PDF con OCR.")
+    return texto

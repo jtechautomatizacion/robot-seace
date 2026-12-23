@@ -1,0 +1,458 @@
+"""database.py - Acceso a SQLite (WAL + FOREIGN KEYS) con tablas globales y tablas aisladas por cliente.
+
+Tablas globales (datos públicos, compartidos):
+    licitaciones, licitacion_items, licitacion_documentos, analisis_bases_cache
+Tablas privadas (siempre filtradas por cliente_id):
+    clientes, movimientos_creditos (libro mayor inmutable), entregables_cliente
+
+Invariantes de integridad financiera, garantizadas por la propia base (no solo por Python):
+    * movimientos_creditos no admite UPDATE ni DELETE.
+    * Cada movimiento debe cuadrar con el anterior: saldo_resultante = saldo previo ± cantidad.
+    * clientes.creditos_disponibles solo puede tomar el valor del último saldo_resultante del libro
+      mayor: ningún UPDATE manual puede crear o borrar créditos sin un movimiento que lo respalde.
+    * Un cliente nace con 0 créditos; los créditos entran solo por RECARGA.
+"""
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+import config
+import ocds
+
+ESQUEMA_VERSION = 1
+
+ESQUEMA = [
+    # ------------------------------------------------------------------ GLOBALES
+    """CREATE TABLE IF NOT EXISTS licitaciones (
+        id                 TEXT PRIMARY KEY,           -- ocid del proceso
+        titulo             TEXT,                       -- nomenclatura (tender.title)
+        descripcion        TEXT,
+        entidad            TEXT,
+        monto              REAL,
+        moneda             TEXT,
+        fecha_publicacion  TEXT,
+        url_ocds           TEXT,
+        raw_json           TEXT,
+        creado_en          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        -- columnas adicionales de la Fase 1 (filtros por cliente / ubicación de las bases)
+        entidad_id         TEXT,
+        departamento       TEXT,
+        provincia          TEXT,
+        metodo             TEXT,
+        categoria          TEXT,
+        fecha_release      TEXT,
+        tiene_bases        INTEGER NOT NULL DEFAULT 0 CHECK (tiene_bases IN (0, 1)),
+        actualizado_en     TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""",
+    """CREATE TABLE IF NOT EXISTS licitacion_items (
+        licitacion_id  TEXT NOT NULL REFERENCES licitaciones(id) ON DELETE CASCADE,
+        item_id        TEXT NOT NULL,
+        producto_id    TEXT,
+        producto_desc  TEXT,
+        esquema        TEXT,
+        unspsc_id      TEXT,
+        unspsc_desc    TEXT,
+        PRIMARY KEY (licitacion_id, item_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS licitacion_documentos (
+        licitacion_id      TEXT NOT NULL REFERENCES licitaciones(id) ON DELETE CASCADE,
+        doc_id             TEXT NOT NULL,
+        titulo             TEXT,
+        url                TEXT,
+        formato            TEXT,
+        tipo               TEXT,
+        fecha_publicacion  TEXT,
+        PRIMARY KEY (licitacion_id, doc_id)
+    )""",
+    """CREATE TABLE IF NOT EXISTS analisis_bases_cache (
+        licitacion_id   TEXT PRIMARY KEY REFERENCES licitaciones(id),
+        hash_pdf        TEXT NOT NULL,
+        resumen_json    TEXT NOT NULL,
+        tokens_usados   INTEGER NOT NULL DEFAULT 0 CHECK (tokens_usados >= 0),
+        fecha_analisis  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_lic_fecha ON licitaciones(fecha_publicacion)",
+    "CREATE INDEX IF NOT EXISTS ix_lic_departamento ON licitaciones(departamento)",
+    # ------------------------------------------------------------------ PRIVADAS (multi-tenant)
+    """CREATE TABLE IF NOT EXISTS clientes (
+        id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+        nombre_empresa        TEXT NOT NULL CHECK (length(trim(nombre_empresa)) > 0),
+        ruc                   TEXT UNIQUE CHECK (ruc IS NULL OR (length(ruc) = 11 AND ruc NOT GLOB '*[^0-9]*')),
+        rubro_palabras_clave  TEXT,
+        monto_minimo          REAL NOT NULL DEFAULT 0 CHECK (monto_minimo >= 0),
+        creditos_disponibles  INTEGER NOT NULL DEFAULT 0 CHECK (creditos_disponibles >= 0),
+        activo                BOOLEAN NOT NULL DEFAULT 1 CHECK (activo IN (0, 1)),
+        creado_en             TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )""",
+    """CREATE TABLE IF NOT EXISTS movimientos_creditos (
+        id                INTEGER PRIMARY KEY AUTOINCREMENT,
+        cliente_id        INTEGER NOT NULL,
+        tipo              TEXT NOT NULL CHECK (tipo IN ('RECARGA', 'CONSUMO', 'REEMBOLSO')),
+        cantidad          INTEGER NOT NULL CHECK (cantidad > 0),
+        saldo_resultante  INTEGER NOT NULL CHECK (saldo_resultante >= 0),
+        descripcion       TEXT NOT NULL CHECK (length(trim(descripcion)) > 0),
+        licitacion_id     TEXT,
+        fecha             TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (cliente_id) REFERENCES clientes(id),
+        FOREIGN KEY (licitacion_id) REFERENCES licitaciones(id),
+        CHECK (tipo = 'RECARGA' OR licitacion_id IS NOT NULL)
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_mov_cliente ON movimientos_creditos(cliente_id, id)",
+    """CREATE TABLE IF NOT EXISTS entregables_cliente (
+        id               INTEGER PRIMARY KEY AUTOINCREMENT,
+        cliente_id       INTEGER NOT NULL,
+        licitacion_id    TEXT NOT NULL,
+        tipo_entregable  TEXT NOT NULL CHECK (tipo_entregable IN ('ANALISIS_BASES', 'BORRADOR_WORD')),
+        ruta_archivo     TEXT,
+        fecha            TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (cliente_id) REFERENCES clientes(id),
+        FOREIGN KEY (licitacion_id) REFERENCES licitaciones(id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS ix_entregables_cliente ON entregables_cliente(cliente_id)",
+    # ------------------------------------------------------------------ TRIGGERS de integridad
+    """CREATE TRIGGER IF NOT EXISTS movimientos_no_update
+       BEFORE UPDATE ON movimientos_creditos
+       BEGIN SELECT RAISE(ABORT, 'movimientos_creditos es inmutable: registra un REEMBOLSO o RECARGA'); END""",
+    """CREATE TRIGGER IF NOT EXISTS movimientos_no_delete
+       BEFORE DELETE ON movimientos_creditos
+       BEGIN SELECT RAISE(ABORT, 'movimientos_creditos es inmutable: no se pueden borrar movimientos'); END""",
+    """CREATE TRIGGER IF NOT EXISTS movimientos_saldo_coherente
+       BEFORE INSERT ON movimientos_creditos
+       WHEN NEW.saldo_resultante IS NOT
+            COALESCE((SELECT saldo_resultante FROM movimientos_creditos
+                      WHERE cliente_id = NEW.cliente_id ORDER BY id DESC LIMIT 1), 0)
+            + CASE NEW.tipo WHEN 'CONSUMO' THEN -NEW.cantidad ELSE NEW.cantidad END
+       BEGIN SELECT RAISE(ABORT, 'movimiento incoherente con el saldo anterior del libro mayor'); END""",
+    """CREATE TRIGGER IF NOT EXISTS clientes_saldo_inicial_cero
+       BEFORE INSERT ON clientes
+       WHEN NEW.creditos_disponibles IS NOT 0
+       BEGIN SELECT RAISE(ABORT, 'un cliente nace con 0 créditos: usa recargar_creditos'); END""",
+    """CREATE TRIGGER IF NOT EXISTS clientes_saldo_respaldado
+       BEFORE UPDATE OF creditos_disponibles ON clientes
+       WHEN NEW.creditos_disponibles IS NOT
+            COALESCE((SELECT saldo_resultante FROM movimientos_creditos
+                      WHERE cliente_id = NEW.id ORDER BY id DESC LIMIT 1), 0)
+       BEGIN SELECT RAISE(ABORT, 'saldo sin respaldo en movimientos_creditos'); END""",
+    """CREATE TRIGGER IF NOT EXISTS clientes_id_inmutable
+       BEFORE UPDATE OF id ON clientes
+       BEGIN SELECT RAISE(ABORT, 'el id de un cliente no se puede cambiar'); END""",
+]
+
+
+# =========================================================================== conexión
+def conectar(db_path=None) -> sqlite3.Connection:
+    """Abre una conexión con WAL, claves foráneas activas y espera ante bloqueos.
+
+    isolation_level=None: Python no abre transacciones implícitas; se usan explícitamente con
+    `transaccion()` (BEGIN IMMEDIATE), lo que evita condiciones de carrera entre procesos.
+    """
+    con = sqlite3.connect(Path(db_path or config.DB_PATH), timeout=30, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys = ON")
+    con.execute("PRAGMA journal_mode = WAL")
+    con.execute("PRAGMA synchronous = FULL")  # máxima durabilidad: hay saldos de clientes
+    con.execute("PRAGMA busy_timeout = 30000")
+    if con.execute("PRAGMA foreign_keys").fetchone()[0] != 1:
+        con.close()
+        raise RuntimeError("SQLite no activó FOREIGN KEYS")
+    return con
+
+
+@contextmanager
+def transaccion(con: sqlite3.Connection, modo: str = "IMMEDIATE"):
+    """BEGIN IMMEDIATE ... COMMIT, con ROLLBACK ante cualquier excepción."""
+    if modo not in ("DEFERRED", "IMMEDIATE", "EXCLUSIVE"):
+        raise ValueError(modo)
+    con.execute(f"BEGIN {modo}")
+    try:
+        yield con
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    else:
+        con.execute("COMMIT")
+
+
+def _ahora_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")  # mismo formato que CURRENT_TIMESTAMP
+
+
+def _columnas(con, tabla) -> set:
+    return {r[1] for r in con.execute(f"PRAGMA table_info({tabla})")}
+
+
+def _respaldar(con) -> Path:
+    """Copia de seguridad consistente (API de backup de SQLite) antes de migrar."""
+    ruta_db = Path(con.execute("PRAGMA database_list").fetchone()[2])
+    destino = ruta_db.with_name(f"{ruta_db.name}.bak-{datetime.now():%Y%m%d-%H%M%S}")
+    with sqlite3.connect(destino) as copia:
+        con.backup(copia)
+    copia.close()
+    return destino
+
+
+def inicializar(con: sqlite3.Connection) -> None:
+    """Crea el esquema. Si encuentra la base de la Fase 1 (tabla con columna 'ocid'), la respalda
+    y migra sus licitaciones reprocesando raw_json, todo en una sola transacción."""
+    version = con.execute("PRAGMA user_version").fetchone()[0]
+    if version == ESQUEMA_VERSION:
+        return
+    if version > ESQUEMA_VERSION:
+        raise RuntimeError(f"La base tiene esquema v{version}, más nuevo que este código (v{ESQUEMA_VERSION}).")
+
+    legado = "ocid" in _columnas(con, "licitaciones")
+    if legado:
+        print(f"Migrando base de la Fase 1. Respaldo: {_respaldar(con).name}")
+    with transaccion(con):
+        filas = []
+        if legado:
+            filas = con.execute("SELECT raw_json, capturado_en FROM licitaciones").fetchall()
+            for tabla in ("items", "documentos", "licitaciones"):
+                con.execute(f"DROP TABLE IF EXISTS {tabla}")
+        for sql in ESQUEMA:
+            con.execute(sql)
+        for raw, capturado_en in filas:
+            creado = None
+            if capturado_en:  # hora local de la Fase 1 -> UTC, como CURRENT_TIMESTAMP
+                creado = datetime.fromisoformat(capturado_en).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            upsert_licitacion(con, ocds.parsear_release(json.loads(raw)), creado_en=creado)
+        con.execute(f"PRAGMA user_version = {ESQUEMA_VERSION}")
+    if legado:
+        print(f"Migración completa: {len(filas)} licitaciones.")
+
+
+def abrir(db_path=None) -> sqlite3.Connection:
+    """conectar() + inicializar(): punto de entrada recomendado."""
+    con = conectar(db_path)
+    inicializar(con)
+    return con
+
+
+# =========================================================================== licitaciones (global)
+_COLS_LIC = ["id", "titulo", "descripcion", "entidad", "monto", "moneda", "fecha_publicacion",
+             "url_ocds", "raw_json", "entidad_id", "departamento", "provincia", "metodo",
+             "categoria", "fecha_release", "tiene_bases"]
+
+
+def upsert_licitacion(con, datos: dict, creado_en: str = None) -> str:
+    """Inserta o actualiza (por id/ocid) una licitación ya parseada con ocds.parsear_release.
+    Debe llamarse dentro de una transacción. Devuelve 'nueva' o 'actualizada'."""
+    lic = datos["licitacion"]
+    existia = con.execute("SELECT 1 FROM licitaciones WHERE id = ?", (lic["id"],)).fetchone() is not None
+    columnas = ", ".join(_COLS_LIC)
+    marcadores = ", ".join("?" for _ in _COLS_LIC)
+    actualizar = ", ".join(f"{c} = excluded.{c}" for c in _COLS_LIC if c != "id")
+    con.execute(
+        f"""INSERT INTO licitaciones ({columnas}, creado_en, actualizado_en)
+            VALUES ({marcadores}, COALESCE(?, CURRENT_TIMESTAMP), CURRENT_TIMESTAMP)
+            ON CONFLICT(id) DO UPDATE SET {actualizar}, actualizado_en = CURRENT_TIMESTAMP""",
+        [lic[c] for c in _COLS_LIC] + [creado_en],
+    )
+    # Ítems y documentos reflejan siempre el estado más reciente del proceso.
+    con.execute("DELETE FROM licitacion_items WHERE licitacion_id = ?", (lic["id"],))
+    con.execute("DELETE FROM licitacion_documentos WHERE licitacion_id = ?", (lic["id"],))
+    con.executemany(
+        "INSERT OR REPLACE INTO licitacion_items VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [(lic["id"], i["item_id"], i["producto_id"], i["producto_desc"], i["esquema"],
+          i["unspsc_id"], i["unspsc_desc"]) for i in datos["items"]],
+    )
+    con.executemany(
+        "INSERT OR REPLACE INTO licitacion_documentos VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [(lic["id"], d["doc_id"], d["titulo"], d["url"], d["formato"], d["tipo"],
+          d["fecha_publicacion"]) for d in datos["documentos"]],
+    )
+    return "actualizada" if existia else "nueva"
+
+
+def obtener_analisis_cache(con, licitacion_id: str, hash_pdf: str):
+    """Devuelve el análisis cacheado solo si corresponde exactamente al mismo PDF (mismo hash)."""
+    return con.execute(
+        "SELECT * FROM analisis_bases_cache WHERE licitacion_id = ? AND hash_pdf = ?",
+        (licitacion_id, hash_pdf),
+    ).fetchone()
+
+
+def obtener_analisis_por_hash(con, hash_pdf: str):
+    """Análisis REAL (nunca MOCK:) de un PDF idéntico, aunque sea de otra licitación."""
+    if not hash_pdf or hash_pdf.startswith("MOCK:"):
+        return None
+    return con.execute(
+        "SELECT * FROM analisis_bases_cache WHERE hash_pdf = ? AND hash_pdf NOT LIKE 'MOCK:%' LIMIT 1",
+        (hash_pdf,),
+    ).fetchone()
+
+
+def guardar_analisis_cache(con, licitacion_id: str, hash_pdf: str, resumen: dict, tokens_usados: int) -> None:
+    """Guarda/reemplaza el análisis de las bases (si cambian las bases, cambia el hash)."""
+    with transaccion(con):
+        con.execute(
+            """INSERT INTO analisis_bases_cache (licitacion_id, hash_pdf, resumen_json, tokens_usados, fecha_analisis)
+               VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
+               ON CONFLICT(licitacion_id) DO UPDATE SET hash_pdf = excluded.hash_pdf,
+                 resumen_json = excluded.resumen_json, tokens_usados = excluded.tokens_usados,
+                 fecha_analisis = CURRENT_TIMESTAMP""",
+            (licitacion_id, hash_pdf, json.dumps(resumen, ensure_ascii=False), int(tokens_usados)),
+        )
+
+
+# =========================================================================== clientes (privado)
+def crear_cliente(con, nombre_empresa: str, ruc: str = None, rubro_palabras_clave: str = None,
+                  monto_minimo: float = 0) -> int:
+    """Crea un cliente con 0 créditos (los créditos se cargan solo con creditos.recargar_creditos)."""
+    nombre_empresa = (nombre_empresa or "").strip()
+    if not nombre_empresa:
+        raise ValueError("nombre_empresa es obligatorio")
+    ruc = (ruc or "").strip() or None
+    if ruc is not None and not (len(ruc) == 11 and ruc.isdigit()):
+        raise ValueError("El RUC debe tener 11 dígitos")
+    with transaccion(con):
+        cur = con.execute(
+            "INSERT INTO clientes (nombre_empresa, ruc, rubro_palabras_clave, monto_minimo) VALUES (?, ?, ?, ?)",
+            (nombre_empresa, ruc, rubro_palabras_clave, monto_minimo),
+        )
+    return cur.lastrowid
+
+
+def obtener_cliente(con, cliente_id: int):
+    return con.execute("SELECT * FROM clientes WHERE id = ?", (cliente_id,)).fetchone()
+
+
+def movimientos_de_cliente(con, cliente_id: int) -> list:
+    """Historial de créditos de UN cliente (el filtro por cliente_id es obligatorio)."""
+    return con.execute(
+        "SELECT * FROM movimientos_creditos WHERE cliente_id = ? ORDER BY id", (cliente_id,)
+    ).fetchall()
+
+
+def entregables_de_cliente(con, cliente_id: int) -> list:
+    return con.execute(
+        "SELECT * FROM entregables_cliente WHERE cliente_id = ? ORDER BY id", (cliente_id,)
+    ).fetchall()
+
+
+def registrar_entregable(con, cliente_id: int, licitacion_id: str, tipo_entregable: str, ruta_archivo) -> int:
+    """Registra un entregable. El archivo debe estar dentro de la carpeta privada de ESE cliente."""
+    carpeta = config.carpeta_privada_cliente(config.CARPETA_BORRADORES, cliente_id)
+    ruta = Path(ruta_archivo).resolve()
+    if carpeta not in ruta.parents:
+        raise ValueError(f"El archivo debe estar dentro de {carpeta}")
+    with transaccion(con):
+        cur = con.execute(
+            "INSERT INTO entregables_cliente (cliente_id, licitacion_id, tipo_entregable, ruta_archivo) VALUES (?, ?, ?, ?)",
+            (cliente_id, licitacion_id, tipo_entregable, str(ruta.relative_to(config.BASE_DIR))),
+        )
+    return cur.lastrowid
+
+
+def listar_clientes(con, solo_activos: bool = False) -> list:
+    sql = "SELECT * FROM clientes" + (" WHERE activo = 1" if solo_activos else "") + " ORDER BY nombre_empresa"
+    return con.execute(sql).fetchall()
+
+
+def cambiar_estado_cliente(con, cliente_id: int, activo: bool) -> None:
+    with transaccion(con):
+        cur = con.execute("UPDATE clientes SET activo = ? WHERE id = ?", (1 if activo else 0, cliente_id))
+        if cur.rowcount != 1:
+            raise ValueError(f"No existe el cliente {cliente_id}")
+
+
+def movimientos(con, cliente_id: int = None) -> list:
+    """Libro mayor con el nombre del cliente. Con cliente_id, SOLO los de ese cliente."""
+    sql = """SELECT m.*, c.nombre_empresa FROM movimientos_creditos m
+             JOIN clientes c ON c.id = m.cliente_id"""
+    if cliente_id is None:
+        return con.execute(sql + " ORDER BY m.id DESC").fetchall()
+    return con.execute(sql + " WHERE m.cliente_id = ? ORDER BY m.id", (cliente_id,)).fetchall()
+
+
+# =========================================================================== consultas del panel
+def metricas(con) -> dict:
+    return dict(con.execute(
+        """SELECT (SELECT COUNT(*) FROM licitaciones)                              AS licitaciones,
+                  (SELECT COUNT(*) FROM licitaciones WHERE tiene_bases = 1)        AS con_bases,
+                  (SELECT COUNT(*) FROM clientes WHERE activo = 1)                 AS clientes_activos,
+                  (SELECT COALESCE(SUM(creditos_disponibles), 0) FROM clientes)    AS creditos_circulacion,
+                  (SELECT MAX(actualizado_en) FROM licitaciones)                   AS ultima_actualizacion"""
+    ).fetchone())
+
+
+def valores_distintos(con, columna: str, departamento: str = None) -> list:
+    if columna not in ("departamento", "provincia"):  # nunca interpolar columnas arbitrarias
+        raise ValueError(columna)
+    sql = f"SELECT DISTINCT {columna} FROM licitaciones WHERE {columna} IS NOT NULL AND {columna} <> ''"
+    params = []
+    if departamento:
+        sql += " AND departamento = ?"
+        params.append(departamento)
+    return [r[0] for r in con.execute(sql + f" ORDER BY {columna}", params)]
+
+
+def _escapar_like(texto: str) -> str:
+    return texto.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def buscar_licitaciones(con, texto: str = "", departamento: str = None, provincia: str = None,
+                        monto_min: float = None, monto_max: float = None, incluir_sin_monto: bool = True,
+                        solo_con_bases: bool = False, limite: int = 500) -> list:
+    condiciones, params = [], []
+    for palabra in (texto or "").split():
+        condiciones.append("(titulo LIKE ? ESCAPE '\\' OR descripcion LIKE ? ESCAPE '\\')")
+        patron = f"%{_escapar_like(palabra)}%"
+        params += [patron, patron]
+    if departamento:
+        condiciones.append("departamento = ?")
+        params.append(departamento)
+    if provincia:
+        condiciones.append("provincia = ?")
+        params.append(provincia)
+    rango = []
+    if monto_min is not None:
+        rango.append("monto >= ?")
+        params.append(monto_min)
+    if monto_max is not None:
+        rango.append("monto <= ?")
+        params.append(monto_max)
+    if rango:
+        filtro = " AND ".join(rango)
+        condiciones.append(f"(({filtro}) OR monto IS NULL)" if incluir_sin_monto else f"({filtro})")
+    elif not incluir_sin_monto:
+        condiciones.append("monto IS NOT NULL")
+    if solo_con_bases:
+        condiciones.append("tiene_bases = 1")
+    where = (" WHERE " + " AND ".join(condiciones)) if condiciones else ""
+    params.append(int(limite))
+    return con.execute(
+        f"""SELECT id, titulo, descripcion, entidad, departamento, provincia, monto, moneda,
+                   fecha_publicacion, tiene_bases, categoria, metodo, url_ocds
+            FROM licitaciones{where} ORDER BY fecha_publicacion DESC LIMIT ?""",
+        params,
+    ).fetchall()
+
+
+def obtener_licitacion(con, licitacion_id: str):
+    return con.execute("SELECT * FROM licitaciones WHERE id = ?", (licitacion_id,)).fetchone()
+
+
+def items_de_licitacion(con, licitacion_id: str) -> list:
+    return con.execute(
+        "SELECT * FROM licitacion_items WHERE licitacion_id = ? ORDER BY item_id", (licitacion_id,)
+    ).fetchall()
+
+
+def documentos_de_licitacion(con, licitacion_id: str) -> list:
+    return con.execute(
+        """SELECT * FROM licitacion_documentos WHERE licitacion_id = ?
+           ORDER BY (tipo = 'biddingDocuments') DESC, fecha_publicacion""",
+        (licitacion_id,),
+    ).fetchall()
+
+
+def licitaciones_recientes(con, limite: int = 2000) -> list:
+    return con.execute(
+        """SELECT id, titulo, descripcion, entidad, departamento, provincia, monto, moneda,
+                  fecha_publicacion, tiene_bases
+           FROM licitaciones ORDER BY fecha_publicacion DESC LIMIT ?""",
+        (int(limite),),
+    ).fetchall()

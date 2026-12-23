@@ -1,0 +1,9 @@
+requests>=2.31
+streamlit>=1.40
+python-docx>=1.1
+pandas>=2.2
+openpyxl>=3.1          # exportar estados de cuenta a Excel
+tzdata>=2024.1         # zona horaria America/Lima en Windows (zoneinfo)
+anthropic>=2.21,<3     # SDK oficial (API 2026-10-21: no admite temperature)
+pymupdf>=1.24          # extracción de texto de PDFs (import pymupdf)
+httpx>=0.25            # descarga blindada de bases (streaming + límites)

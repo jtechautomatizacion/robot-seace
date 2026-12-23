@@ -1,0 +1,39 @@
+# --- Secretos ---------------------------------------------------------------
+.env
+.env.*
+!.env.example
+
+# --- Bases de datos (contienen datos de clientes y saldos) -------------------
+*.db
+*.sqlite
+*.sqlite3
+*.db-wal
+*.db-shm
+*.db-journal
+*.bak-*
+
+# --- Archivos sensibles de clientes -----------------------------------------
+# Se ignora el contenido pero se conserva la carpeta (vía .gitkeep).
+borradores_clientes/*
+!borradores_clientes/.gitkeep
+cvs_privados/*
+!cvs_privados/.gitkeep
+
+# --- Logs del panel (pueden contener rutas y detalles internos) ---------------
+logs/
+
+# --- Python ------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# --- Material de video y multimedia (grabaciones propias, muy pesadas) -------
+reel/
+*.mp4
+*.mp3
+*.wav
+.hyperframes/
+
+# --- Material de clientes que no va al repositorio público ------------------
+KIPU.html

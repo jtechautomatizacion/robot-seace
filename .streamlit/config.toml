@@ -1,0 +1,14 @@
+# Configuración del panel administrativo (no contiene secretos).
+[server]
+address = "127.0.0.1"        # solo accesible desde esta PC; no exponer a la red sin HTTPS + proxy
+headless = true
+maxUploadSize = 50           # MB: bases (lector_pdf.MAX_BYTES). Los CVs se limitan a 10 MB en archivos.py
+enableXsrfProtection = true
+runOnSave = false
+
+[browser]
+gatherUsageStats = false
+
+[client]
+showErrorDetails = "none"    # nunca mostrar trazas internas en el navegador
+toolbarMode = "minimal"

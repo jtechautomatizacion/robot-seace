@@ -10,7 +10,8 @@
 *.db-wal
 *.db-shm
 *.db-journal
-*.bak-*
+# Respaldos de la base (seace.db.bak-AAAAMMDD-HHMMSS, *.bak, *.bak1…): contienen el libro mayor
+*.bak*
 
 # --- Archivos sensibles de clientes -----------------------------------------
 # Se ignora el contenido pero se conserva la carpeta (vía .gitkeep).
@@ -21,6 +22,7 @@ cvs_privados/*
 
 # --- Logs del panel (pueden contener rutas y detalles internos) ---------------
 logs/
+*.log
 
 # --- Python ------------------------------------------------------------------
 __pycache__/
@@ -31,9 +33,25 @@ venv/
 # --- Material de video y multimedia (grabaciones propias, muy pesadas) -------
 reel/
 *.mp4
+*.mov
+*.webm
+*.mkv
 *.mp3
 *.wav
+*.m4a
 .hyperframes/
+
+# --- Temporales de render (HyperFrames / Remotion / ffmpeg) ------------------
+renders/
+out/
+*.cuadros/
+frames/
+node_modules/
+*.tmp
+*.part
+
+# --- Configuración local de herramientas (puede contener rutas o permisos) ---
+.claude/settings.local.json
 
 # --- Material de clientes que no va al repositorio público ------------------
 KIPU.html

@@ -3,7 +3,8 @@
 Cubre: migración v3 (tabla alertas_enviadas, consentimiento y chat en clientes, triggers de auditoría), alta y
 baja de alertas (Ley N° 29733), modo --dry-run (en proceso y por consola), envío por Telegram y webhook con una
 capa HTTP falsa, bloqueo de duplicados (idempotencia), exclusión de entidades impedidas y de bienes/obras para
-RUC 10 RHE, reintentos (429, 5xx, red), estado incierto, horario silencioso y que ningún secreto llegue al log.
+RUC 10 RHE, reintentos (429, 5xx, red), estado incierto, horario silencioso, que ningún secreto llegue al log y
+el cronograma (VENCIDA nunca se alerta; URGENTE con < 48 h lleva su etiqueta y va primero).
 
     python tests/prueba_alertas.py
 Usa una base y carpetas temporales: no toca data/seace.db ni envía nada a Telegram ni a ningún webhook.
@@ -19,7 +20,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -50,6 +51,8 @@ import requests  # noqa: E402
 
 from backend import creditos  # noqa: E402
 from backend import database  # noqa: E402
+from backend import reglas_negocio  # noqa: E402
+from backend import servicios  # noqa: E402
 from backend.utilidades import ahora_lima  # noqa: E402
 from workers import alertador  # noqa: E402
 from workers import ocds  # noqa: E402
@@ -62,14 +65,24 @@ ENTIDAD_IMPEDIDA = "MUNICIPALIDAD PROVINCIAL DE HUANCAYO"
 RUTA_LOG = config.CARPETA_LOGS / "panel.log"
 
 
-def release(ocid, titulo, entidad, entidad_id, descripcion, categoria="services", dias_atras=1):
+def iso(horas_desde_ahora: float) -> str:
+    return (ahora_lima() + timedelta(hours=horas_desde_ahora)).isoformat(timespec="seconds")
+
+
+def release(ocid, titulo, entidad, entidad_id, descripcion, categoria="services", dias_atras=1,
+            registro=None, consultas_fin=None):
+    """registro=(inicio, fin) -> tender.tenderPeriod; consultas_fin -> tender.enquiryPeriod.endDate (ISO)."""
     fecha = (ahora_lima() - timedelta(days=dias_atras)).isoformat(timespec="seconds")
-    return ocds.parsear_release({
-        "ocid": ocid, "date": fecha, "buyer": {"id": entidad_id, "name": entidad},
-        "tender": {"title": titulo, "description": descripcion, "datePublished": fecha,
-                   "mainProcurementCategory": categoria, "value": {"amount": 250_000, "currency": "PEN"},
-                   "documents": [{"id": "d1", "url": f"https://prod1.seace.gob.pe/bases/{ocid}.pdf", "format": "pdf",
-                                  "documentType": "biddingDocuments", "title": "Bases Administrativas"}]}})
+    tender = {"title": titulo, "description": descripcion, "datePublished": fecha,
+              "mainProcurementCategory": categoria, "value": {"amount": 250_000, "currency": "PEN"},
+              "documents": [{"id": "d1", "url": f"https://prod1.seace.gob.pe/bases/{ocid}.pdf", "format": "pdf",
+                             "documentType": "biddingDocuments", "title": "Bases Administrativas"}]}
+    if registro:
+        tender["tenderPeriod"] = {"startDate": registro[0], "endDate": registro[1]}
+    if consultas_fin:
+        tender["enquiryPeriod"] = {"startDate": fecha, "endDate": consultas_fin}
+    return ocds.parsear_release({"ocid": ocid, "date": fecha, "buyer": {"id": entidad_id, "name": entidad},
+                                 "tender": tender})
 
 
 class HTTPFalso:
@@ -113,6 +126,16 @@ class BaseAlertas(unittest.TestCase):
                         "Supervisión antigua", dias_atras=20),
                 *(release(f"ocds-lote-{n}", f"CP-LOTE-{n}-2026", "MUNICIPALIDAD DISTRITAL DE CHILCA", "E1",
                           "Limpieza de canales de regadío") for n in range(1, 8)),
+                # cronograma (rubro «topografía», que no usa ninguna otra prueba)
+                release("ocds-cr-vencida", "CP-TOPO-VENCIDA", "MUNICIPALIDAD DISTRITAL DE CHILCA", "E1",
+                        "Levantamiento de topografía", registro=(iso(-72), iso(-2)), consultas_fin=iso(-30)),
+                release("ocds-cr-normal", "CP-TOPO-NORMAL", "MUNICIPALIDAD DISTRITAL DE CHILCA", "E1",
+                        "Servicio de topografía catastral", consultas_fin=iso(24 * 5)),
+                release("ocds-cr-urgente", "CP-TOPO-URGENTE", "GOBIERNO REGIONAL DE JUNÍN", "E2",
+                        "Estudio de topografía", consultas_fin=iso(20)),
+                # marcador del OECE: tenderPeriod con inicio = fin a las 00:00 del día de la convocatoria
+                release("ocds-cr-marcador", "CP-TOPO-MARCADOR", "GOBIERNO REGIONAL DE JUNÍN", "E2",
+                        "Topografía de canales", registro=(iso(-30), iso(-30)), consultas_fin=iso(24 * 4)),
             ):
                 database.upsert_licitacion(cls.con, datos)
 
@@ -426,6 +449,94 @@ class TestAlertador(BaseAlertas):
     def test_html_de_telegram(self):
         self.assertEqual(alertador.a_html_telegram("*Hola* <b>x</b> & *A*B*"),
                          "<b>Hola</b> &lt;b&gt;x&lt;/b&gt; &amp; <b>A</b>B*")
+
+
+
+# =========================================================================== cronograma
+class TestCronograma(BaseAlertas):
+    AHORA = datetime(2026, 12, 23, 12, 0, tzinfo=timezone(timedelta(hours=-5)))
+
+    def lic(self, registro_inicio=None, registro_fin=None, consultas_fin=None):
+        return {"registro_inicio": registro_inicio, "registro_fin": registro_fin, "consultas_fin": consultas_fin}
+
+    def estado(self, **kw):
+        return reglas_negocio.evaluar_cronograma(self.lic(**kw), self.AHORA)
+
+    def test_reglas_de_vigencia_y_urgencia(self):
+        casos = [  # (descripción, campos, estado esperado, hito)
+            ("registro real ya cerrado", dict(registro_inicio="2026-12-15T00:00:00-05:00",
+                                              registro_fin="2026-12-23T11:59:00-05:00"), "VENCIDA", "registro"),
+            ("cierra justo ahora", dict(registro_fin="2026-12-23T12:00:00-05:00"), "VENCIDA", "registro"),
+            ("registro en 10 h", dict(registro_inicio="2026-12-15T00:00:00-05:00",
+                                      registro_fin="2026-12-23T22:00:00-05:00"), "URGENTE", "registro"),
+            ("consultas en 47 h", dict(consultas_fin="2026-12-25T11:00:00-05:00"), "URGENTE", "consultas"),
+            ("consultas en 49 h", dict(consultas_fin="2026-12-25T13:00:00-05:00"), "VIGENTE", None),
+            ("consultas ya cerradas, registro desconocido", dict(consultas_fin="2026-12-20T23:59:00-05:00"), "VIGENTE", None),
+            ("marcador del OECE (inicio = fin, pasado)", dict(registro_inicio="2026-12-07T00:00:00-05:00",
+                                                             registro_fin="2026-12-07T00:00:00-05:00"), "VIGENTE", None),
+            ("sin fechas", {}, "VIGENTE", None),
+            ("fecha ilegible", dict(registro_fin="no-es-fecha", consultas_fin="31/12/2026"), "VIGENTE", None),
+            ("sin zona = hora de Lima", dict(consultas_fin="2026-12-24T10:00:00"), "URGENTE", "consultas"),
+            ("en UTC: 17:00Z = 12:00 Lima, ya cerró", dict(registro_fin="2026-12-23T17:00:00Z"), "VENCIDA", "registro"),
+        ]
+        for descripcion, campos, esperado, hito in casos:
+            with self.subTest(descripcion):
+                r = self.estado(**campos)
+                self.assertEqual((r["estado"], r["hito"]), (esperado, hito))
+        urgente = self.estado(registro_fin="2026-12-23T22:00:00-05:00", consultas_fin="2026-12-24T09:00:00-05:00")
+        self.assertEqual((urgente["hito"], urgente["horas_restantes"]), ("registro", 10.0), "manda el cierre más próximo")
+        self.assertIn("registro de participantes", urgente["motivo"])
+        vencida = self.estado(registro_fin="2026-12-23T11:59:00-05:00")
+        self.assertTrue(vencida["motivo"].startswith(reglas_negocio.MOTIVO_VENCIDA))
+        self.assertIn("23/12/2026 11:59", vencida["motivo"], "la fecha se muestra en hora de Lima")
+
+    def test_cruces_descartan_vencidas_y_mensaje_marca_urgentes(self):
+        cliente = database.obtener_cliente(self.con, self.nuevo_cliente(rubro="topografía"))
+        cruces, descartadas = servicios.cruces_y_descartes(self.con, cliente, dias=3)
+        self.assertEqual({c["id"] for c in cruces}, {"ocds-cr-normal", "ocds-cr-urgente", "ocds-cr-marcador"},
+                         "el marcador del OECE no cuenta como registro cerrado")
+        self.assertEqual([(d["id"], d["motivo_descarte"][:len(reglas_negocio.MOTIVO_VENCIDA)]) for d in descartadas],
+                         [("ocds-cr-vencida", reglas_negocio.MOTIVO_VENCIDA)])
+        texto = servicios.texto_mensaje(self.con, cliente, cruces)
+        self.assertIn(f"{reglas_negocio.ETIQUETA_URGENTE} CP-TOPO-URGENTE", texto)
+        self.assertEqual(texto.count(reglas_negocio.ETIQUETA_URGENTE), 1, "solo la que cierra en < 48 h")
+        self.assertIn("❓ Consultas y observaciones hasta:", texto)
+        # aunque la vencida llegue al mensaje desde un resultado viejo, nunca se incluye
+        vieja = [dict(d) for d in descartadas]
+        self.assertNotIn("CP-TOPO-VENCIDA", servicios.texto_mensaje(self.con, cliente, vieja + cruces))
+        self.assertIn("no encontramos convocatorias", servicios.texto_mensaje(self.con, cliente, vieja))
+
+    def test_alertador_nunca_envia_vencidas_y_prioriza_urgentes(self):
+        os.environ["TELEGRAM_BOT_TOKEN"] = TOKEN
+        cid = self.nuevo_cliente(rubro="topografía")
+        simulacro = self.ejecutar(cid, dry_run=True)
+        self.assertEqual(simulacro.vencidas, 1)
+        self.assertNotIn("ocds-cr-vencida", [o for _, _, ocids, _ in simulacro.mensajes for o in ocids])
+        r = self.ejecutar(cid)
+        self.assertEqual((r.enviadas, r.vencidas, len(self.http.llamadas)), (3, 1, 1))
+        texto = self.http.llamadas[0].json_body["text"]
+        self.assertNotIn("CP-TOPO-VENCIDA", texto)
+        self.assertIn("<b>1. [⚠️ URGENTE - Cierra pronto] CP-TOPO-URGENTE</b>", texto, "la urgente va primera")
+        self.assertNotIn(("ocds-cr-vencida", "TELEGRAM"), self.filas(cid), "la vencida ni se registra")
+        self.assertEqual(self.ejecutar(cid).enviadas, 0, "nada más que enviar: la vencida no gasta mensajes")
+        self.assertIn(f"Alertador: cliente={cid} vencidas_omitidas=1", leer_log())
+
+    def test_defensa_en_profundidad_si_vence_antes_de_enviar(self):
+        """Si una convocatoria vence entre la búsqueda de cruces y el envío, el alertador la vuelve a filtrar."""
+        os.environ["TELEGRAM_BOT_TOKEN"] = TOKEN
+        cid = self.nuevo_cliente(rubro="topografía")
+        original = servicios.cruces_y_descartes
+
+        def sin_filtro(con, cliente, dias=15, limite=30):  # simula cruces calculados antes del vencimiento
+            cruces, descartadas = original(con, cliente, dias, limite)
+            return cruces + [d for d in descartadas if d["id"] == "ocds-cr-vencida"], []
+        servicios.cruces_y_descartes = sin_filtro
+        try:
+            self.ejecutar(cid)
+        finally:
+            servicios.cruces_y_descartes = original
+        self.assertNotIn("CP-TOPO-VENCIDA", self.http.llamadas[0].json_body["text"])
+        self.assertNotIn(("ocds-cr-vencida", "TELEGRAM"), self.filas(cid))
 
 
 if __name__ == "__main__":

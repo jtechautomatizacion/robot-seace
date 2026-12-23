@@ -638,7 +638,11 @@ def documentos_de_licitacion(con, licitacion_id: str) -> list:
 def licitaciones_recientes(con, limite: int = 2000) -> list:
     return con.execute(
         """SELECT id, titulo, descripcion, entidad, entidad_id, departamento, provincia, monto, moneda,
-                  fecha_publicacion, tiene_bases, categoria, metodo
+                  fecha_publicacion, tiene_bases, categoria, metodo,
+                  -- cronograma para reglas_negocio.evaluar_cronograma (json_valid: un raw_json dañado no rompe la consulta)
+                  CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.tender.tenderPeriod.startDate') END AS registro_inicio,
+                  CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.tender.tenderPeriod.endDate') END AS registro_fin,
+                  CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.tender.enquiryPeriod.endDate') END AS consultas_fin
            FROM licitaciones ORDER BY fecha_publicacion DESC LIMIT ?""",
         (int(limite),),
     ).fetchall()

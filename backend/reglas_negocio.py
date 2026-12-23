@@ -12,6 +12,14 @@ Dos momentos:
    cacheada por SHA-256 del PDF y compartida entre clientes) con el perfil del cliente.
    Las reglas solo pueden EMPEORAR el semáforo de la IA (VERDE -> AMARILLO -> ROJO), nunca mejorarlo.
 
+3. CRONOGRAMA (evaluar_cronograma): vigencia y urgencia según las fechas del OCDS, comparadas con la hora actual
+   (las fechas llevan zona; sin zona se asumen de Lima).
+     * VENCIDA: ya cerró el registro de participantes. Nunca se alerta ni entra en el mensaje.
+     * URGENTE: faltan menos de HORAS_URGENCIA (48 h) para el cierre del registro o de consultas y observaciones.
+   Limitación del origen: el OCDS del OECE publica tenderPeriod como marcador (inicio = fin = 00:00 del día de la
+   convocatoria), no como el cierre real del registro; ese marcador se ignora. Hoy, en la práctica, VENCIDA solo
+   aparece si llega un tenderPeriod real, y URGENTE sale de enquiryPeriod.endDate (consultas y observaciones).
+
 ¿Por qué el semáforo final no lo calcula Claude con los datos del cliente? Porque el análisis se
 reutiliza entre clientes por hash del PDF: un semáforo personalizado quedaría servido al cliente
 equivocado. Además, así el perfil comercial del cliente (experiencia facturada, régimen, entidades
@@ -20,6 +28,7 @@ excluidas) no sale hacia la API (minimización, Ley N° 29733) y el resultado es
 import json
 import re
 import unicodedata
+from datetime import datetime, timedelta, timezone
 
 REGIMENES = {
     "RUC20_FACTURA": "Emite factura (RUC 20, o RUC 10 con negocio)",
@@ -241,3 +250,55 @@ def evaluar_semaforo(analisis: dict, cliente, lic=None) -> dict:
 
     return {"semaforo": nivel, "semaforo_ia": ia, "motivos": motivos, "alerta_regimen": alerta,
             "candados": list(analisis.get("candados_detectados") or [])}
+
+
+# =========================================================================== 3. cronograma
+HORAS_URGENCIA = 48
+ETIQUETA_URGENTE = "[⚠️ URGENTE - Cierra pronto]"
+VIGENTE, URGENTE, VENCIDA = "VIGENTE", "URGENTE", "VENCIDA"
+MOTIVO_VENCIDA = "Convocatoria vencida: el registro de participantes cerró"
+HITOS = {"registro": "registro de participantes", "consultas": "plazo de consultas y observaciones"}
+_LIMA = timezone(timedelta(hours=-5), "America/Lima")  # Perú no usa horario de verano
+
+
+def _fecha(valor):
+    """Fecha ISO del OCDS -> datetime con zona (sin zona se asume Lima); None si falta o no se entiende."""
+    if not valor:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(valor).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=_LIMA)
+
+
+def _texto_lima(dt) -> str:
+    return dt.astimezone(_LIMA).strftime("%d/%m/%Y %H:%M")
+
+
+def fechas_cronograma(lic) -> dict:
+    """{'registro': cierre del registro de participantes, 'consultas': cierre de consultas y observaciones}
+    (datetime o None). Campos de database.licitaciones_recientes: registro_inicio / registro_fin
+    (tender.tenderPeriod) y consultas_fin (tender.enquiryPeriod.endDate). Un tenderPeriod con fin <= inicio
+    es el marcador que publica el OECE, no un cierre real: se ignora."""
+    inicio, fin = _fecha(_campo(lic, "registro_inicio")), _fecha(_campo(lic, "registro_fin"))
+    return {"registro": fin if fin and (inicio is None or fin > inicio) else None,
+            "consultas": _fecha(_campo(lic, "consultas_fin"))}
+
+
+def evaluar_cronograma(lic, ahora=None) -> dict:
+    """Vigencia de la convocatoria frente a la hora actual. Devuelve
+    {"estado": VIGENTE|URGENTE|VENCIDA, "registro", "consultas", "hito", "horas_restantes", "motivo"}."""
+    ahora = ahora or datetime.now(timezone.utc)
+    fechas = fechas_cronograma(lic)
+    if fechas["registro"] and fechas["registro"] <= ahora:
+        return {"estado": VENCIDA, **fechas, "hito": "registro", "horas_restantes": 0.0,
+                "motivo": f"{MOTIVO_VENCIDA} el {_texto_lima(fechas['registro'])} (hora de Lima)"}
+    urgentes = sorted((fecha - ahora, hito) for hito, fecha in fechas.items()
+                      if fecha and timedelta(0) < fecha - ahora <= timedelta(hours=HORAS_URGENCIA))
+    if urgentes:
+        falta, hito = urgentes[0]
+        horas = round(falta.total_seconds() / 3600, 1)
+        return {"estado": URGENTE, **fechas, "hito": hito, "horas_restantes": horas,
+                "motivo": f"Cierra el {HITOS[hito]} el {_texto_lima(fechas[hito])} (en {horas:g} h)"}
+    return {"estado": VIGENTE, **fechas, "hito": None, "horas_restantes": None, "motivo": None}

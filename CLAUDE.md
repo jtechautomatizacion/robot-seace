@@ -55,7 +55,7 @@ robot-seace/
 | `backend/lector_pdf.py` | Descarga blindada de bases (https, dominios permitidos, 45 s, 50 MB, SHA-256), `cargar_pdf_manual` (mismas verificaciones para PDFs subidos), extracción `[PÁGINA N]` y aduana `validar_texto_extraible` (rechaza escaneos sin texto antes de cobrar) |
 | `backend/privacidad_pii.py` | Anonimización local de CVs (Ley N° 29733), `nombres_a_ocultar` + `separar_nombres`, verificación fail-closed `verificar_sin_pii` |
 | `backend/cerebro_ia.py` | Prompts, esquemas JSON, validación local, `analizar_bases_pdf` (incluye `semaforo`, `alerta_regimen`, `candados_detectados`, `experiencia_requerida_soles`, `permite_consorcio`), `generar_borrador_propuesta` |
-| `backend/reglas_negocio.py` | Motor de reglas Ley N° 32069, puro (sin BD ni IA): perfil del cliente (`validar_perfil`), descarte pre-IA (`motivo_descarte`) y semáforo por cliente (`evaluar_semaforo`) |
+| `backend/reglas_negocio.py` | Motor de reglas Ley N° 32069, puro (sin BD ni IA): perfil del cliente (`validar_perfil`), descarte pre-IA (`motivo_descarte`), semáforo por cliente (`evaluar_semaforo`) y cronograma (`evaluar_cronograma`: VENCIDA / URGENTE < 48 h) |
 
 ## Reglas de seguridad innegociables
 
@@ -157,6 +157,11 @@ Las pruebas usan bases y carpetas temporales: nunca crear clientes de prueba en 
   `(cliente_id, ocid, canal)`: se reserva (`ENVIANDO`) antes de enviar y, si el resultado es incierto, no se reintenta
   (mejor perder un aviso que duplicarlo). `alertas_enviadas` no admite DELETE y una `ENVIADA` no se modifica.
   El webhook recibe `cliente_id` y resuelve el destinatario de su lado: esta base no guarda teléfonos. Sin cobro por alerta.
+- **Cronograma:** una convocatoria `VENCIDA` (registro de participantes cerrado) va a `descartadas` y nunca se alerta;
+  si faltan < 48 h para el cierre del registro o de consultas/observaciones, `texto_mensaje` antepone
+  `[⚠️ URGENTE - Cierra pronto]` y el alertador la envía primero. Ojo: el OCDS del OECE publica `tenderPeriod` como
+  marcador (inicio = fin = 00:00 del día de la convocatoria); se ignora. No inventar el cierre del registro a partir de
+  otras fechas: descartaría oportunidades vivas.
 
 ## Reels de Facebook (JTech) — reglas obligatorias
 

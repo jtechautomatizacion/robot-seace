@@ -72,7 +72,8 @@ def cruces_y_descartes(con, cliente, dias: int = 15, limite: int = 30) -> tuple:
     """(cruces, descartadas). Cruce = licitación reciente que menciona alguna palabra clave del cliente y
     cumple su monto mínimo (las de monto no informado se incluyen: el monto real suele estar en las bases).
     Las que coinciden pero caen en una regla dura de reglas_negocio (entidad excluida, RUC 10 RHE frente a
-    bienes u obras) van a `descartadas` con su motivo: nunca llegan al mensaje ni a la IA."""
+    bienes u obras) o ya están VENCIDAS por cronograma van a `descartadas` con su motivo: nunca llegan al
+    mensaje ni a las alertas. Cada cruce lleva su `cronograma` (reglas_negocio.evaluar_cronograma)."""
     claves = palabras_clave(cliente["rubro_palabras_clave"])
     if not claves:
         return [], []
@@ -89,10 +90,14 @@ def cruces_y_descartes(con, cliente, dias: int = 15, limite: int = 30) -> tuple:
         texto = normalizar(f"{lic['titulo']} {lic['descripcion']}")
         coinciden = [k for k, patron in patrones if patron.search(texto)]
         if coinciden:
-            if motivo := reglas_negocio.motivo_descarte(cliente, lic):
+            cronograma = reglas_negocio.evaluar_cronograma(lic)
+            motivo = reglas_negocio.motivo_descarte(cliente, lic)
+            if motivo is None and cronograma["estado"] == reglas_negocio.VENCIDA:
+                motivo = cronograma["motivo"]
+            if motivo:
                 descartadas.append({**dict(lic), "coincidencias": coinciden, "motivo_descarte": motivo})
             else:
-                resultado.append({**dict(lic), "coincidencias": coinciden})
+                resultado.append({**dict(lic), "coincidencias": coinciden, "cronograma": cronograma})
         if len(resultado) >= limite:
             break
     return resultado, descartadas
@@ -109,20 +114,30 @@ def url_segura(url) -> bool:
 
 
 def texto_mensaje(con, cliente, cruces: list) -> str:
-    """Mensaje listo para WhatsApp/Telegram (*negrita* funciona en ambos)."""
+    """Mensaje listo para WhatsApp/Telegram (*negrita* funciona en ambos).
+    El cronograma se evalúa en el momento: una convocatoria VENCIDA nunca entra y la que cierra el registro o las
+    consultas en menos de 48 h lleva reglas_negocio.ETIQUETA_URGENTE delante del título."""
+    cronogramas = [(c, reglas_negocio.evaluar_cronograma(c)) for c in cruces]
+    cronogramas = [(c, cr) for c, cr in cronogramas if cr["estado"] != reglas_negocio.VENCIDA]
+    cruces = [c for c, _ in cronogramas]
     if not cruces:
         return f"Hola {cliente['nombre_empresa']}, por ahora no encontramos convocatorias nuevas para tu rubro. Seguimos monitoreando."
     lineas = [f"Hola *{cliente['nombre_empresa']}* 👋", "",
               f"Encontramos *{len(cruces)}* convocatoria(s) en el SEACE que coinciden con tu rubro:", ""]
-    for n, c in enumerate(cruces, 1):
+    for n, (c, cronograma) in enumerate(cronogramas, 1):
         monto = f"{c['moneda'] or 'PEN'} {c['monto']:,.2f}" if c["monto"] else "Monto no informado"
         desc = (c["descripcion"] or "").strip()
         desc = desc[:220] + "…" if len(desc) > 220 else desc
-        lineas += [f"*{n}. {c['titulo']}*",
+        urgente = f"{reglas_negocio.ETIQUETA_URGENTE} " if cronograma["estado"] == reglas_negocio.URGENTE else ""
+        lineas += [f"*{n}. {urgente}{c['titulo']}*",
                    f"🏛️ {c['entidad']} ({c['departamento'] or 's/d'})",
                    f"💰 {monto}",
-                   f"📅 Publicada: {a_lima(c['fecha_publicacion'], '%d/%m/%Y')}",
-                   f"📝 {desc}"]
+                   f"📅 Publicada: {a_lima(c['fecha_publicacion'], '%d/%m/%Y')}"]
+        if cronograma["registro"]:
+            lineas.append(f"🖊️ Registro de participantes hasta: {a_lima(cronograma['registro'])}")
+        if cronograma["consultas"]:
+            lineas.append(f"❓ Consultas y observaciones hasta: {a_lima(cronograma['consultas'])}")
+        lineas.append(f"📝 {desc}")
         if url := _url_bases(con, c["id"]):
             lineas.append(f"📄 Bases: {url}")
         lineas.append("")

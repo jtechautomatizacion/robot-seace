@@ -502,6 +502,14 @@ def modulo_entrega(con) -> None:
         seccion_entregables(con, cliente)
 
 
+def texto_cronograma(cronograma: dict) -> str:
+    if cronograma["estado"] == reglas_negocio.URGENTE:
+        return f"⚠️ URGENTE · {cronograma['motivo']}"
+    if cronograma["consultas"]:
+        return f"Consultas hasta {a_lima(cronograma['consultas'])}"
+    return "Sin fechas en el OCDS"
+
+
 def seccion_cruces(con, cliente) -> None:
     dias = st.slider("Publicadas en los últimos (días)", 1, 90, 15)
     clave = f"_cruces_{cliente['id']}"
@@ -518,6 +526,7 @@ def seccion_cruces(con, cliente) -> None:
     if cruces:
         df = tabla_licitaciones(cruces)
         df.insert(1, "Coincide con", [", ".join(c["coincidencias"]) for c in cruces])
+        df.insert(2, "Cronograma", [texto_cronograma(reglas_negocio.evaluar_cronograma(c)) for c in cruces])
         st.dataframe(df, hide_index=True, width="stretch")
     if descartadas:
         with st.expander(f"🚫 Descartadas por reglas de negocio ({len(descartadas)})"):

@@ -1,8 +1,9 @@
 """alertador.py - Worker de alertas automáticas: avisa a cada cliente de las convocatorias nuevas de su rubro.
 
 Flujo por cliente (activo y con consentimiento registrado, Ley N° 29733) y por canal:
-    1. Cruces compatibles con servicios.cruces_y_descartes: rubro, monto mínimo y motor de reglas Ley 32069.
-       Las entidades excluidas y los demás descartes nunca llegan al mensaje.
+    1. Cruces compatibles con servicios.cruces_y_descartes: rubro, monto mínimo, motor de reglas Ley 32069 y
+       cronograma. Las entidades excluidas, los demás descartes y las convocatorias VENCIDAS (registro cerrado)
+       nunca llegan al mensaje; las URGENTES (cierre en < 48 h) van primero y con su etiqueta.
     2. Se quitan las licitaciones que ya están en alertas_enviadas para ese cliente y canal (salvo ERROR,
        que se reintenta).
     3. Un solo mensaje por cliente y canal con hasta MAX_POR_MENSAJE convocatorias, armado SOLO con
@@ -43,6 +44,7 @@ import requests  # noqa: E402
 
 from backend import config  # noqa: E402
 from backend import database  # noqa: E402
+from backend import reglas_negocio  # noqa: E402
 from backend import servicios  # noqa: E402
 from backend.utilidades import ahora_lima, logger, registrar_error  # noqa: E402
 
@@ -71,6 +73,7 @@ class Resumen:
     fallidas: int = 0      # licitaciones cuyo envío falló (ERROR o FALLIDA)
     inciertas: int = 0     # resultado desconocido: quedan en ENVIANDO y no se reintentan
     simuladas: int = 0     # --dry-run
+    vencidas: int = 0      # convocatorias del rubro omitidas por registro cerrado (no gastan mensajes)
     silencioso: bool = False
     mensajes: list = field(default_factory=list)  # [(cliente_id, canal, ocids, texto)] solo en simulacro
 
@@ -232,7 +235,15 @@ def ejecutar(con, *, dry_run: bool = False, canales=None, dias: int = DIAS_POR_D
         cid = int(cliente["id"])
         if not servicios.palabras_clave(cliente["rubro_palabras_clave"]):
             continue
-        cruces = servicios.cruces_y_descartes(con, cliente, dias=dias, limite=LIMITE_BUSQUEDA)[0]
+        cruces, descartadas = servicios.cruces_y_descartes(con, cliente, dias=dias, limite=LIMITE_BUSQUEDA)
+        vencidas = sum(d["motivo_descarte"].startswith(reglas_negocio.MOTIVO_VENCIDA) for d in descartadas)
+        if vencidas:
+            resumen.vencidas += vencidas
+            logger().info("Alertador: cliente=%s vencidas_omitidas=%s", cid, vencidas)
+        # Defensa en profundidad: el cronograma se vuelve a evaluar justo antes de enviar.
+        estados = {c["id"]: reglas_negocio.evaluar_cronograma(c)["estado"] for c in cruces}
+        cruces = [c for c in cruces if estados[c["id"]] != reglas_negocio.VENCIDA]
+        cruces.sort(key=lambda c: estados[c["id"]] != reglas_negocio.URGENTE)  # urgentes primero (orden estable)
         for canal in canales:
             if canal == "TELEGRAM" and not cliente["telegram_chat_id"]:
                 continue
@@ -281,7 +292,7 @@ def ejecutar(con, *, dry_run: bool = False, canales=None, dias: int = DIAS_POR_D
                    + {OK: "enviada(s)", ERROR: f"NO enviada(s) ({detalle})", INCIERTO: f"en estado incierto ({detalle})"}[estado])
 
     salida(f"\nResumen: enviadas {resumen.enviadas} · fallidas {resumen.fallidas} · inciertas {resumen.inciertas}"
-           f" · simuladas {resumen.simuladas}")
+           f" · simuladas {resumen.simuladas} · vencidas omitidas {resumen.vencidas}")
     return resumen
 
 

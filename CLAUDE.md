@@ -19,7 +19,7 @@ Sistema de monitoreo y análisis de licitaciones del SEACE (Perú, Ley N° 32069
 robot-seace/
 ├── frontend/   panel_admin.py                    (1 · Presentación)
 ├── backend/    config, database, creditos, auth, archivos, utilidades, servicios,
-│               lector_pdf, privacidad_pii, cerebro_ia (2 · Servicios / Seguridad)
+│               lector_pdf, privacidad_pii, cerebro_ia, reglas_negocio (2 · Servicios / Seguridad)
 ├── workers/    recolector.py, ocds.py            (3 · Workers)
 ├── tests/      prueba_creditos, prueba_ia, prueba_panel, probar_api
 ├── data/       seace.db, borradores_clientes/, cvs_privados/, logs/   (4 · Persistencia; ignorado por git)
@@ -53,7 +53,8 @@ robot-seace/
 | `frontend/panel_admin.py` | Solo interfaz (4 módulos). Sin lógica de negocio ni SQL de escritura |
 | `backend/lector_pdf.py` | Descarga blindada de bases (https, dominios permitidos, 45 s, 50 MB, SHA-256), `cargar_pdf_manual` (mismas verificaciones para PDFs subidos), extracción `[PÁGINA N]` y aduana `validar_texto_extraible` (rechaza escaneos sin texto antes de cobrar) |
 | `backend/privacidad_pii.py` | Anonimización local de CVs (Ley N° 29733), `nombres_a_ocultar` + `separar_nombres`, verificación fail-closed `verificar_sin_pii` |
-| `backend/cerebro_ia.py` | Prompts, esquemas JSON, validación local, `analizar_bases_pdf`, `generar_borrador_propuesta` |
+| `backend/cerebro_ia.py` | Prompts, esquemas JSON, validación local, `analizar_bases_pdf` (incluye `semaforo`, `alerta_regimen`, `candados_detectados`, `experiencia_requerida_soles`, `permite_consorcio`), `generar_borrador_propuesta` |
+| `backend/reglas_negocio.py` | Motor de reglas Ley N° 32069, puro (sin BD ni IA): perfil del cliente (`validar_perfil`), descarte pre-IA (`motivo_descarte`) y semáforo por cliente (`evaluar_semaforo`) |
 
 ## Reglas de seguridad innegociables
 
@@ -78,7 +79,7 @@ Además:
 - Sin secretos en el código: todo por `config.secreto()`. `.gitignore` bloquea `.env`, `*.db*`, `*.bak*`, `logs/`
   y **todo `data/` por defecto** (solo se suben los `.gitkeep` de `data/borradores_clientes/` y `data/cvs_privados/`).
 - Toda ruta de archivo se valida con `config.ruta_dentro_de()` / `archivos.ruta_en_carpeta_cliente()`.
-- Validar antes de cobrar (incluida la aduana de texto del PDF); si algo falla después del cobro,
+- Validar antes de cobrar (motor de reglas y aduana de texto del PDF incluidos); si algo falla después del cobro,
   `ejecutar_servicio` reembolsa automáticamente. Todo rechazo previsible va antes del cobro: un reembolso
   también deja asientos en el libro mayor.
 - Diagrama de capas, aduanas de seguridad y plan de evolución (PostgreSQL, workers de alertas): `ARQUITECTURA.md`.
@@ -99,6 +100,10 @@ El PDF se obtiene **antes de cobrar** (`servicios._preparar_bases_reales`), en e
 3. Si la descarga falla (403, timeout…) y la licitación **ya tiene un análisis real**, se reutiliza y se
    devuelve un aviso (`ResultadoServicio.avisos`, se muestra con `st.warning`).
 4. Si no hay PDF ni análisis real: `ServicioError` pidiendo la subida manual, **sin movimiento en el libro mayor**.
+0. **Motor de reglas** (`reglas_negocio.motivo_descarte`, en ambos modos y antes de leer cualquier PDF): si la
+   entidad está en `entidades_excluidas` del cliente → «Entidad excluida por regla de impedimento/jurisdicción»;
+   si el cliente es `RUC10_RHE` y el objeto es bien u obra (OCDS `mainProcurementCategory`, o Licitación Pública
+   si falta) → descarte. `ServicioError` sin cobro, sin descarga y sin tokens. Los cruces descartados no van al mensaje.
 5. **Aduana de texto** (`servicios._aduana_texto` → `lector_pdf.validar_texto_extraible`, en modo real y simulado):
    exige ≥ 300 caracteres alfanuméricos útiles (sin contar `[PÁGINA N]`) y que ≥ 25 % de las páginas tengan
    ≥ 200 (el sello «Firmado digitalmente por…» de un escaneo no cuenta como texto). Si no, `ErrorPDFSinTexto` →
@@ -137,7 +142,12 @@ Las pruebas usan bases y carpetas temporales: nunca crear clientes de prueba en 
 - Código, mensajes y nombres en español. Errores de negocio como excepciones propias con mensaje apto para el operador.
 - Esquemas JSON de la IA: todos los campos `required`, `additionalProperties: false`, sin `null`
   (usar `"NO ESPECIFICADO EN LAS BASES"` y página `0`).
-- Al cambiar el esquema de la BD, subir `ESQUEMA_VERSION` y migrar con respaldo (`_respaldar`).
+- Al cambiar el esquema de la BD, subir `ESQUEMA_VERSION` y añadir la migración en `database.MIGRACIONES` (se respalda
+  sola y va en una transacción). `ESQUEMA` es el v1 y no se edita. Versión actual: **2** (perfil Ley 32069 en `clientes`).
+- **Semáforo:** Claude evalúa solo las bases (análisis genérico, cacheado por SHA-256 y compartido entre clientes);
+  `reglas_negocio.evaluar_semaforo` lo combina con el perfil de cada cliente y **solo puede empeorarlo**. Nunca guardar
+  datos de un cliente en `analisis_bases_cache` ni enviar su perfil comercial a la API. `entidades_excluidas` puede
+  revelar parentescos: no va a logs ni a la IA; el panel solo muestra cuántas hay.
 
 ## Reels de Facebook (JTech) — reglas obligatorias
 

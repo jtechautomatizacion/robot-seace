@@ -1,8 +1,9 @@
 """servicios.py - Lógica de negocio del panel (sin Streamlit): cruces, recolector y servicios con crédito.
 
 Flujo de un servicio con costo (ejecutar_servicio):
-    1. Validaciones previas ANTES de cobrar: licitación, bases, IA disponible, PDF (subido o descargado)
-       y aduana de texto (_aduana_texto): un PDF escaneado sin texto se rechaza sin asiento en el libro.
+    1. Validaciones previas ANTES de cobrar: licitación, motor de reglas (reglas_negocio.motivo_descarte:
+       entidad excluida, RUC 10 RHE frente a bienes u obras), bases, IA disponible, PDF (subido o
+       descargado) y aduana de texto (_aduana_texto). Ningún descarte deja asiento en el libro mayor.
     2. consumir_creditos()  -> si no alcanza, SaldoInsuficienteError y no se hace nada.
     3. Obtener análisis + generar .docx + registrar entregable:
        - MOCK_IA=true: análisis simulado con prefijo MOCK: (nunca pisa un análisis real).
@@ -33,6 +34,7 @@ from backend import creditos
 from backend import database
 from backend import lector_pdf
 from backend import privacidad_pii
+from backend import reglas_negocio
 from backend.archivos import escribir_nuevo, nombre_seguro, ruta_en_carpeta_cliente
 from backend.utilidades import a_datetime, a_lima, ahora_lima, logger
 
@@ -62,15 +64,22 @@ def palabras_clave(rubro: str) -> list:
 
 
 def cruces_para_cliente(con, cliente, dias: int = 15, limite: int = 30) -> list:
-    """Licitaciones recientes que mencionan alguna palabra clave del cliente y cumplen su monto mínimo.
-    Las de monto no informado se incluyen (marcadas), porque el monto real suele estar en las bases."""
+    """Licitaciones recientes que coinciden con el rubro del cliente y pasan las reglas duras."""
+    return cruces_y_descartes(con, cliente, dias, limite)[0]
+
+
+def cruces_y_descartes(con, cliente, dias: int = 15, limite: int = 30) -> tuple:
+    """(cruces, descartadas). Cruce = licitación reciente que menciona alguna palabra clave del cliente y
+    cumple su monto mínimo (las de monto no informado se incluyen: el monto real suele estar en las bases).
+    Las que coinciden pero caen en una regla dura de reglas_negocio (entidad excluida, RUC 10 RHE frente a
+    bienes u obras) van a `descartadas` con su motivo: nunca llegan al mensaje ni a la IA."""
     claves = palabras_clave(cliente["rubro_palabras_clave"])
     if not claves:
-        return []
+        return [], []
     patrones = [(k, re.compile(r"\b" + re.escape(k))) for k in claves]
     desde = ahora_lima() - timedelta(days=dias)
     minimo = cliente["monto_minimo"] or 0
-    resultado = []
+    resultado, descartadas = [], []
     for lic in database.licitaciones_recientes(con):
         fecha = a_datetime(lic["fecha_publicacion"])
         if fecha is None or fecha < desde:
@@ -80,10 +89,13 @@ def cruces_para_cliente(con, cliente, dias: int = 15, limite: int = 30) -> list:
         texto = normalizar(f"{lic['titulo']} {lic['descripcion']}")
         coinciden = [k for k, patron in patrones if patron.search(texto)]
         if coinciden:
-            resultado.append({**dict(lic), "coincidencias": coinciden})
+            if motivo := reglas_negocio.motivo_descarte(cliente, lic):
+                descartadas.append({**dict(lic), "coincidencias": coinciden, "motivo_descarte": motivo})
+            else:
+                resultado.append({**dict(lic), "coincidencias": coinciden})
         if len(resultado) >= limite:
             break
-    return resultado
+    return resultado, descartadas
 
 
 def _url_bases(con, licitacion_id: str):
@@ -176,6 +188,7 @@ class ResultadoServicio:
     entregable_id: int
     alertas: list = field(default_factory=list)  # posibles prompt injections reportadas por la IA
     avisos: list = field(default_factory=list)   # avisos operativos (p.ej. bases no verificables)
+    semaforo: dict = None                        # reglas_negocio.evaluar_semaforo para ESTE cliente
 
 
 def documento_bases(con, licitacion_id: str):
@@ -214,6 +227,15 @@ def _analisis_simulado(con, lic) -> dict:
         "penalidades_y_riesgos": [{"descripcion": "[SIMULADO] Verificar penalidades y garantías en las bases", "nivel": "MEDIO", "pagina": 0}],
         "citas_paginas": [],
         "recomendacion": {"decision": "EVALUAR_CON_CUIDADO", "fundamento": "[SIMULADO] Sin análisis real de las bases."},
+        "semaforo": "AMARILLO",
+        "fundamento_semaforo": "[SIMULADO] Sin análisis real de las bases: no se evaluaron requisitos ni candados.",
+        "alerta_regimen": reglas_negocio.tipo_objeto(lic) in ("BIEN", "OBRA", "BIEN_U_OBRA"),
+        "fundamento_alerta_regimen": "[SIMULADO] Deducido de la categoría OCDS del proceso, no de los TDR.",
+        "experiencia_requerida_soles": 0,
+        "permite_consorcio": "NO_ESPECIFICADO",
+        "candados_detectados": [{"descripcion": "[SIMULADO] Revisar requisitos restrictivos y plazos en las bases",
+                                 "tipo": "OTRO", "pagina": 0,
+                                 "sustento_observacion": "[SIMULADO] Sin análisis real: no presentar como observación."}],
         "alertas_seguridad": [],
     }
     cerebro_ia.validar_esquema(analisis, cerebro_ia.ESQUEMA_ANALISIS)
@@ -411,7 +433,36 @@ def _lista(doc, elementos) -> None:
         _escribir(doc.add_paragraph(style="List Bullet"), e)
 
 
-def _docx(cliente, lic, tipo: str, resumen: dict, simulado: bool, borrador: dict = None) -> bytes:
+_COLOR_SEMAFORO = {"VERDE": "1E8449", "AMARILLO": "B7950B", "ROJO": "C0392B"}
+_TIPO_CANDADO = {"REQUISITO_RESTRICTIVO": "Requisito restrictivo", "PLAZO_CRITICO": "Plazo crítico",
+                 "DIRECCIONAMIENTO": "Posible direccionamiento", "OTRO": "Otro"}
+
+
+def _seccion_viabilidad(doc, cliente, semaforo: dict) -> None:
+    """Semáforo por cliente + candados para la etapa de consultas y observaciones (Ley N° 32069)."""
+    from docx.shared import Pt, RGBColor
+
+    doc.add_heading(f"Semáforo de viabilidad para {cliente['nombre_empresa']}", level=1)
+    tabla = doc.add_table(rows=1, cols=1)
+    tabla.style = "Table Grid"
+    celda = tabla.rows[0].cells[0]
+    _sombrear(celda, _COLOR_SEMAFORO[semaforo["semaforo"]])
+    run = celda.paragraphs[0].add_run(f"SEMÁFORO: {semaforo['semaforo']}")
+    run.bold = True
+    run.font.size = Pt(14)
+    run.font.color.rgb = RGBColor(*_BLANCO)
+    doc.add_paragraph()
+    _lista(doc, semaforo["motivos"])
+    regimen = reglas_negocio.REGIMENES.get(cliente["regimen_tributario"], cliente["regimen_tributario"])
+    doc.add_paragraph(f"Régimen del cliente: {regimen}. Alerta de régimen en las bases: "
+                      f"{'SÍ (exigen factura, bienes/materiales o ejecución a todo costo)' if semaforo['alerta_regimen'] else 'No'}.")
+    doc.add_heading("Candados para la etapa de consultas y observaciones", level=2)
+    _tabla(doc, ["Tipo", "Requisito o plazo", "Sustento para observar", "Pág."],
+           [[_TIPO_CANDADO.get(c.get("tipo"), "Otro"), c.get("descripcion", ""), c.get("sustento_observacion", ""),
+             _pag(c.get("pagina"))] for c in semaforo["candados"]])
+
+
+def _docx(cliente, lic, tipo: str, resumen: dict, simulado: bool, borrador: dict = None, semaforo: dict = None) -> bytes:
     from docx import Document
     from docx.shared import Pt, RGBColor
 
@@ -447,6 +498,8 @@ def _docx(cliente, lic, tipo: str, resumen: dict, simulado: bool, borrador: dict
     if alertas:
         doc.add_heading("⚠ Alertas de seguridad (posibles instrucciones ocultas en los documentos)", level=1)
         _lista(doc, alertas)
+
+    _seccion_viabilidad(doc, cliente, semaforo or reglas_negocio.evaluar_semaforo(resumen, cliente, lic))
 
     if tipo == "ANALISIS_BASES":
         doc.add_heading("Resumen ejecutivo", level=1)
@@ -534,6 +587,11 @@ def ejecutar_servicio(con, cliente_id: int, licitacion_id: str, tipo: str, *, pd
     lic = database.obtener_licitacion(con, licitacion_id)
     if lic is None:
         raise ServicioError("Licitación inexistente.")
+    # Motor de reglas (Ley 32069): descarte determinístico ANTES de leer PDFs, cobrar o gastar tokens.
+    if motivo := reglas_negocio.motivo_descarte(cliente, lic):
+        logger().info("Servicio %s descartado por reglas de negocio: cliente=%s licitacion=%s", tipo, cliente_id, lic["id"])
+        raise ServicioError(f"{motivo}. Licitación descartada antes de cobrar: no se cobró ningún crédito "
+                            "ni se usó la IA.")
     pdf_manual = None
     if pdf_bases is not None:  # mismas verificaciones que la descarga: 50 MB, %PDF-, SHA-256
         try:
@@ -570,7 +628,8 @@ def ejecutar_servicio(con, cliente_id: int, licitacion_id: str, tipo: str, *, pd
                         else cerebro_ia.generar_borrador_propuesta(analisis, texto_cvs, dict(cliente),
                                                                    nombres_ocultos=nombres_a_ocultar))
             logger().info("Borrador: cliente=%s cvs=%s datos_personales_ocultos=%s", cliente_id, n_cvs, n_ocultos)
-        contenido = _docx(cliente, lic, tipo, analisis, simulado, borrador)
+        semaforo = reglas_negocio.evaluar_semaforo(analisis, cliente, lic)  # por cliente: el análisis es compartido
+        contenido = _docx(cliente, lic, tipo, analisis, simulado, borrador, semaforo)
         # sufijo aleatorio: dos entregables en el mismo segundo no deben chocar (escribir_nuevo no sobrescribe)
         nombre = nombre_seguro(f"{tipo}_{lic['titulo']}_{ahora_lima():%Y%m%d-%H%M%S}_{uuid.uuid4().hex[:6]}", ".docx")
         ruta = ruta_en_carpeta_cliente(config.CARPETA_BORRADORES, cliente_id, nombre)
@@ -581,7 +640,7 @@ def ejecutar_servicio(con, cliente_id: int, licitacion_id: str, tipo: str, *, pd
             logger().warning("IA reportó %s alerta(s) de seguridad en licitación %s", len(alertas), lic["id"])
         logger().info("Servicio %s entregado: cliente=%s licitacion=%s cache=%s simulado=%s",
                       tipo, cliente_id, lic["id"], desde_cache, simulado)
-        return ResultadoServicio(nombre, contenido, saldo, desde_cache, simulado, entregable_id, alertas, avisos)
+        return ResultadoServicio(nombre, contenido, saldo, desde_cache, simulado, entregable_id, alertas, avisos, semaforo)
     except BaseException as e:
         if ruta is not None and ruta.exists():
             ruta.unlink(missing_ok=True)

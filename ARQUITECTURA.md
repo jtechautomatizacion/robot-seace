@@ -4,7 +4,7 @@ Documento vivo: describe cómo está construido el sistema **hoy** y hacia dónd
 Las reglas obligatorias de código y seguridad están en [`CLAUDE.md`](CLAUDE.md); si este documento y
 `CLAUDE.md` discrepan, manda `CLAUDE.md` y hay que corregir este archivo.
 
-*Última revisión: 22-dic-2026 (reorganización en capas), esquema de BD versión 1 (`PRAGMA user_version`).*
+*Última revisión: 23-dic-2026 (motor de reglas Ley 32069), esquema de BD versión 2 (`PRAGMA user_version`).*
 
 ---
 
@@ -67,7 +67,7 @@ flowchart TB
 | Capa | Módulos | Responsabilidad | Lo que **no** hace |
 |---|---|---|---|
 | **1. Presentación** — `frontend/` | `frontend/panel_admin.py` (usa `backend/auth.py` como guardia de acceso) | Interfaz del operador (4 módulos), login con `hmac.compare_digest`, bloqueo de 5 intentos / 60 s, cierre por 30 min de inactividad | No tiene lógica de negocio ni SQL de escritura |
-| **2. Servicios / Seguridad** — `backend/` | `servicios`, `lector_pdf`, `privacidad_pii`, `cerebro_ia`, `creditos`, `archivos`, `auth`, `config`, `utilidades` | Reglas de negocio y todas las aduanas de seguridad; orquesta cada servicio con crédito | No guarda credenciales SEACE ni firmas; no se salta los triggers |
+| **2. Servicios / Seguridad** — `backend/` | `servicios`, `reglas_negocio`, `lector_pdf`, `privacidad_pii`, `cerebro_ia`, `creditos`, `archivos`, `auth`, `config`, `utilidades` | Reglas de negocio y todas las aduanas de seguridad; orquesta cada servicio con crédito | No guarda credenciales SEACE ni firmas; no se salta los triggers |
 | **3. Workers** — `workers/` | `recolector.py` + `ocds.py` (parseo OCDS) hoy; worker de alertas (planificado) | Trabajo fuera de la petición del operador: recolectar licitaciones; en el futuro, avisar a clientes | El recolector no toca datos de clientes; solo tablas públicas |
 | **4. Persistencia** — `data/` | `backend/database.py` (esquema, triggers, consultas) + `data/seace.db`, carpetas privadas y `data/logs/` | SQLite en WAL (`foreign_keys=ON`, `synchronous=FULL`), migraciones con respaldo, libro mayor inmutable por triggers | Nada de datos de clientes en tablas globales; todo filtrado por `cliente_id` |
 
@@ -99,6 +99,8 @@ sequenceDiagram
 
     Op->>S: Analizar bases / Borrador (+ PDF opcional)
     S->>DB: cliente activo, licitación existe
+    S->>S: reglas_negocio.motivo_descarte (entidad excluida, RUC 10 RHE vs bien/obra)
+    Note over S: descarte → ServicioError sin cobro, sin descarga, sin tokens
     S->>L: cargar_pdf_manual (≤50 MB, %PDF-, SHA-256)
     alt sin PDF subido (modo real)
         S->>L: validar_url + descargar_pdf
@@ -129,7 +131,9 @@ sequenceDiagram
 | # | Aduana | Dónde | Qué bloquea | Si falla | Prueba |
 |---|---|---|---|---|---|
 | 1 | **Libro mayor atómico e inmutable** | Triggers en `database.py` + `creditos.py` | UPDATE/DELETE de movimientos, saldos incoherentes, saldo de cliente sin respaldo, clientes con saldo inicial ≠ 0 | La BD aborta la transacción (`BEGIN IMMEDIATE` + rollback) | `tests/prueba_creditos.py` (incluye concurrencia) |
-| 2 | **Aduana de texto pre-cobro** | `lector_pdf.validar_texto_extraible` ← `servicios._aduana_texto` | PDFs escaneados en imagen (también los que solo traen el sello «Firmado digitalmente por…»): < 300 caracteres alfanuméricos útiles o < 25 % de páginas con ≥ 200 | `ServicioError` antes de `consumir_creditos`: **saldo y movimientos intactos** | `tests/prueba_ia.py` → `test_aduana_*`, `test_8e`, `test_8f`, `test_8g` |
+| 2a | **Motor de reglas Ley N° 32069 (pre-IA)** | `reglas_negocio.motivo_descarte` ← `servicios.ejecutar_servicio` / `cruces_y_descartes` | Postular ante una entidad con impedimento (parentesco/cargo, jurisdicción) o con RUC 10 RHE a bienes u obras | `ServicioError` antes de leer el PDF y de cobrar; el cruce no llega al mensaje | `tests/prueba_ia.py` → `TestReglasNegocio`, `test_8h`, `test_8i`; `tests/prueba_panel.py` 4c |
+| 2b | **Semáforo por cliente** | `cerebro_ia` (evaluación de las bases) + `reglas_negocio.evaluar_semaforo` | Un semáforo personalizado servido desde la caché compartida a otro cliente; una IA más optimista que las reglas duras | Las reglas solo empeoran el semáforo de la IA; el perfil no sale a la API | `test_8j`, `TestReglasNegocio.test_semaforo_*` |
+| 2c | **Aduana de texto pre-cobro** | `lector_pdf.validar_texto_extraible` ← `servicios._aduana_texto` | PDFs escaneados en imagen (también los que solo traen el sello «Firmado digitalmente por…»): < 300 caracteres alfanuméricos útiles o < 25 % de páginas con ≥ 200 | `ServicioError` antes de `consumir_creditos`: **saldo y movimientos intactos** | `tests/prueba_ia.py` → `test_aduana_*`, `test_8e`, `test_8f`, `test_8g` |
 | 3 | **Anti-prompt injection** (Rule 3) | `cerebro_ia.py` | Instrucciones ocultas en las bases del SEACE | El texto va solo dentro de `<bases_licitacion>` con las etiquetas neutralizadas; la respuesta se valida contra un esquema estricto (`additionalProperties: false`) y el rango real de páginas; si no cuadra, no se guarda y se reembolsa | `tests/prueba_ia.py` → `TestCerebroIA`, `TestEsquemas` |
 | 4 | **PII, Ley N° 29733** (Rule 4) | `privacidad_pii.py` | DNI, correos, teléfonos, RUC 10…, direcciones y nombres indicados por el operador (con sus variantes) saliendo hacia Anthropic | **Fail-closed:** si `verificar_sin_pii` no devuelve `[]`, no se envía nada. Los nombres de archivo de los CVs no salen y los nombres ocultos no van al log | `tests/prueba_ia.py` → `TestAnonimizacionPII`, `test_4`, `test_8d` |
 | 5 | **Descarga blindada (anti-SSRF / DoS)** | `lector_pdf.descargar_pdf` | URLs no https, dominios no permitidos, credenciales embebidas, redirecciones a otros dominios, > 50 MB, > 45 s, no-PDF | `ErrorDescarga` / `ErrorPDF` antes del cobro | `tests/prueba_ia.py` → `TestDescargaPDF` |

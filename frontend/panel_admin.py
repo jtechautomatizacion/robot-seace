@@ -27,6 +27,7 @@ from backend import creditos  # noqa: E402
 from backend import database  # noqa: E402
 from backend import lector_pdf  # noqa: E402
 from backend import privacidad_pii  # noqa: E402
+from backend import reglas_negocio  # noqa: E402
 from backend import servicios  # noqa: E402
 from backend.utilidades import TZ_LIMA, a_csv, a_excel, a_lima, ahora_lima, logger, registrar_error  # noqa: E402
 
@@ -189,6 +190,12 @@ def modulo_clientes(con) -> None:
     if clientes:
         st.dataframe(pd.DataFrame([{
             "id": c["id"], "nombre_empresa": c["nombre_empresa"], "ruc": c["ruc"],
+            "régimen": c["regimen_tributario"],
+            "capítulos RNP": ", ".join(reglas_negocio.CAPITULOS_RNP.get(k, k)
+                                       for k in reglas_negocio.lista_json(c["capitulos_rnp"])) or "—",
+            "experiencia (S/)": c["experiencia_acumulada_soles"],
+            # solo el número: los nombres pueden revelar vínculos de parentesco (dato sensible)
+            "entidades excluidas": len(reglas_negocio.lista_json(c["entidades_excluidas"])),
             "rubro_palabras_clave": c["rubro_palabras_clave"], "monto_minimo": c["monto_minimo"],
             "creditos_disponibles": c["creditos_disponibles"], "activo": bool(c["activo"]),
             "creado (Lima)": a_lima(c["creado_en"]),
@@ -196,10 +203,12 @@ def modulo_clientes(con) -> None:
     else:
         st.info("Aún no hay clientes registrados.")
 
-    t_nuevo, t_recarga, t_estado, t_libro = st.tabs(
-        ["➕ Registrar cliente", "💳 Recargar créditos", "⏸️ Activar / desactivar", "📒 Libro mayor"])
+    t_nuevo, t_perfil, t_recarga, t_estado, t_libro = st.tabs(
+        ["➕ Registrar cliente", "🧭 Perfil Ley 32069", "💳 Recargar créditos", "⏸️ Activar / desactivar", "📒 Libro mayor"])
     with t_nuevo:
         form_nuevo_cliente(con)
+    with t_perfil:
+        form_perfil_cliente(con, clientes)
     with t_recarga:
         form_recarga(con)
     with t_estado:
@@ -215,6 +224,8 @@ def form_nuevo_cliente(con) -> None:
         rubro = st.text_area("Palabras clave del rubro (separadas por coma)",
                              placeholder="obra, supervisión, puente, carretera", max_chars=1000)
         monto_minimo = st.number_input("Monto mínimo de interés (S/)", min_value=0.0, value=0.0, step=10_000.0)
+        st.markdown("**Perfil Ley N° 32069** (motor de reglas: descarta convocatorias antes de cobrar o usar la IA)")
+        perfil = campos_perfil("nuevo")
         enviar = st.form_submit_button("Registrar cliente", type="primary")
     if not enviar:
         return
@@ -225,7 +236,7 @@ def form_nuevo_cliente(con) -> None:
         st.error("El RUC debe tener exactamente 11 dígitos numéricos.")
     else:
         try:
-            cid = database.crear_cliente(con, nombre, ruc or None, rubro.strip() or None, monto_minimo)
+            cid = database.crear_cliente(con, nombre, ruc or None, rubro.strip() or None, monto_minimo, **perfil)
         except sqlite3.IntegrityError:
             st.error("Ya existe un cliente con ese RUC.")
         except ValueError as e:
@@ -234,6 +245,54 @@ def form_nuevo_cliente(con) -> None:
             logger().info("Cliente creado id=%s", cid)
             flash(f"Cliente #{cid} registrado con 0 créditos. Usa «Recargar créditos» para activar su saldo.")
             st.rerun()
+
+
+def campos_perfil(prefijo: str, actual=None) -> dict:
+    """Campos del perfil Ley 32069 (dentro de un st.form). Devuelve kwargs para crear/actualizar el cliente."""
+    regimenes = list(reglas_negocio.REGIMENES)
+    regimen = st.selectbox("Régimen tributario", regimenes, key=f"{prefijo}_regimen",
+                           index=regimenes.index(actual["regimen_tributario"]) if actual else 0,
+                           format_func=lambda r: f"{r} · {reglas_negocio.REGIMENES[r]}",
+                           help="RUC10_RHE: persona natural con recibos por honorarios. No puede contratar bienes "
+                                "ni obras (exigen factura): esas convocatorias se descartan sin cobrar.")
+    capitulos = st.multiselect("Capítulos RNP vigentes", list(reglas_negocio.CAPITULOS_RNP), key=f"{prefijo}_capitulos",
+                               default=reglas_negocio.lista_json(actual["capitulos_rnp"]) if actual else [],
+                               format_func=reglas_negocio.CAPITULOS_RNP.get)
+    experiencia = st.number_input("Experiencia acumulada en la especialidad (S/)", min_value=0,
+                                  max_value=reglas_negocio.MAX_EXPERIENCIA, step=10_000, key=f"{prefijo}_experiencia",
+                                  value=int(actual["experiencia_acumulada_soles"]) if actual else 0,
+                                  help="Monto facturado acreditable. Si es menor al exigido en las bases, el "
+                                       "semáforo pasa a AMARILLO (consorcio) o ROJO (si no se permite consorcio).")
+    entidades = st.text_area("Entidades excluidas (impedimentos por parentesco/cargo o jurisdicción)",
+                             key=f"{prefijo}_entidades", max_chars=10_000,
+                             value="\n".join(reglas_negocio.lista_json(actual["entidades_excluidas"])) if actual else "",
+                             placeholder="Una por línea o separadas por coma. Ej.: Municipalidad Provincial de Huancayo",
+                             help="Se compara sin tildes ni mayúsculas contra el nombre o el ID de la entidad. Solo se "
+                                  "usa en local para descartar convocatorias: no se envía a la IA ni va a los logs.")
+    return {"regimen_tributario": regimen, "capitulos_rnp": capitulos,
+            "experiencia_acumulada_soles": experiencia, "entidades_excluidas": entidades}
+
+
+def form_perfil_cliente(con, clientes) -> None:
+    if not clientes:
+        st.info("No hay clientes.")
+        return
+    mapa = {c["id"]: c for c in clientes}
+    cliente = mapa[st.selectbox("Cliente", list(mapa), format_func=lambda i: etiqueta_cliente(mapa[i]),
+                                key="perfil_cliente")]
+    with st.form(f"perfil_{cliente['id']}"):
+        perfil = campos_perfil(f"perfil_{cliente['id']}", cliente)
+        enviar = st.form_submit_button("Guardar perfil", type="primary")
+    if not enviar:
+        return
+    try:
+        database.actualizar_perfil_cliente(con, int(cliente["id"]), **perfil)
+    except ValueError as e:
+        st.error(str(e))
+    else:
+        logger().info("Perfil Ley 32069 actualizado: cliente=%s", cliente["id"])  # sin los valores (datos sensibles)
+        flash(f"Perfil de {cliente['nombre_empresa']} actualizado.")
+        st.rerun()
 
 
 def form_recarga(con) -> None:
@@ -326,6 +385,11 @@ def modulo_entrega(con) -> None:
     c1.metric("Saldo disponible", f"{cliente['creditos_disponibles']} créditos")
     c2.metric("Monto mínimo", fmt_monto(cliente["monto_minimo"], "PEN") if cliente["monto_minimo"] else "Sin mínimo")
     c3.write(f"**Rubro:** {cliente['rubro_palabras_clave'] or '— (define palabras clave para los cruces)'}")
+    capitulos = ", ".join(reglas_negocio.CAPITULOS_RNP[k] for k in reglas_negocio.lista_json(cliente["capitulos_rnp"])
+                          if k in reglas_negocio.CAPITULOS_RNP)
+    st.caption(f"Perfil Ley 32069: {cliente['regimen_tributario']} · RNP: {capitulos or 'sin capítulos registrados'} · "
+               f"experiencia S/ {cliente['experiencia_acumulada_soles']:,} · "
+               f"{len(reglas_negocio.lista_json(cliente['entidades_excluidas']))} entidad(es) excluida(s).")
 
     t_cruces, t_servicios, t_historial = st.tabs(["🎯 Cruces (0 créditos)", "🧠 Servicios con crédito", "📁 Entregables"])
     with t_cruces:
@@ -343,15 +407,20 @@ def seccion_cruces(con, cliente) -> None:
         if not servicios.palabras_clave(cliente["rubro_palabras_clave"]):
             st.warning("El cliente no tiene palabras clave de rubro.")
             return
-        st.session_state[clave] = servicios.cruces_para_cliente(con, cliente, dias=dias)
+        st.session_state[clave] = servicios.cruces_y_descartes(con, cliente, dias=dias)
     if clave not in st.session_state:
         return
-    cruces = st.session_state[clave]
-    st.caption(f"{len(cruces)} coincidencia(s).")
+    cruces, descartadas = st.session_state[clave]
+    st.caption(f"{len(cruces)} coincidencia(s)."
+               + (f" {len(descartadas)} descartada(s) por el motor de reglas (no van al mensaje)." if descartadas else ""))
     if cruces:
         df = tabla_licitaciones(cruces)
         df.insert(1, "Coincide con", [", ".join(c["coincidencias"]) for c in cruces])
         st.dataframe(df, hide_index=True, width="stretch")
+    if descartadas:
+        with st.expander(f"🚫 Descartadas por reglas de negocio ({len(descartadas)})"):
+            st.dataframe(pd.DataFrame([{"Proceso": d["titulo"], "Entidad": d["entidad"], "Motivo": d["motivo_descarte"]}
+                                       for d in descartadas]), hide_index=True, width="stretch")
     st.markdown("**Mensaje listo para WhatsApp / Telegram** (usa el botón de copiar):")
     st.code(servicios.texto_mensaje(con, cliente, cruces), language=None, wrap_lines=True)
 
@@ -392,6 +461,8 @@ def seccion_servicios(con, cliente) -> None:
 
     if resultado := st.session_state.get("_ultimo_entregable"):
         if resultado["cliente_id"] == cliente["id"]:
+            if semaforo := resultado.get("semaforo"):
+                mostrar_semaforo(semaforo)
             for aviso in resultado.get("avisos", []):
                 st.warning(aviso)
             if resultado.get("alertas"):
@@ -400,6 +471,16 @@ def seccion_servicios(con, cliente) -> None:
                          + "\n- ".join(str(a)[:300] for a in resultado["alertas"]))
             st.download_button(f"⬇️ Descargar {resultado['nombre']}", resultado["contenido"], resultado["nombre"],
                                MIME_DOCX, type="primary", on_click="ignore")
+
+
+def mostrar_semaforo(semaforo: dict) -> None:
+    """Semáforo de viabilidad por cliente (reglas_negocio.evaluar_semaforo)."""
+    mostrar = {"VERDE": st.success, "AMARILLO": st.warning, "ROJO": st.error}[semaforo["semaforo"]]
+    icono = {"VERDE": "🟢", "AMARILLO": "🟡", "ROJO": "🔴"}[semaforo["semaforo"]]
+    candados = len(semaforo.get("candados") or [])
+    mostrar(f"{icono} **Semáforo de viabilidad: {semaforo['semaforo']}**\n\n- " + "\n- ".join(semaforo["motivos"])
+            + (f"\n\n🔒 {candados} candado(s) para observar en la etapa de consultas y observaciones (ver el Word)."
+               if candados else ""))
 
 
 def seccion_bases_manual(con, lic):
@@ -455,7 +536,7 @@ def ejecutar_servicio(con, cliente, lic, tipo: str, pdf_bases=None, nombres=None
     else:
         st.session_state["_ultimo_entregable"] = {"cliente_id": cliente["id"], "nombre": r.nombre_archivo,
                                                   "contenido": r.contenido, "alertas": r.alertas,
-                                                  "avisos": r.avisos}
+                                                  "avisos": r.avisos, "semaforo": r.semaforo}
         origen = "desde caché" if r.desde_cache else "nuevo análisis"
         modo = " (SIMULADO)" if r.simulado else ""
         avanzar_nonce("servicio")

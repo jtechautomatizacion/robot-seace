@@ -18,6 +18,7 @@ import re
 
 from backend import config
 from backend import privacidad_pii
+from backend.reglas_negocio import SEMAFOROS
 from backend.utilidades import logger
 
 MARCADOR_FIRMA = "[COMPLETAR / FIRMAR POR EL POSTOR]"
@@ -53,6 +54,17 @@ TAREA_ANALISIS = f"""TAREA: Analiza las bases contenidas en <bases_licitacion> p
 - En "citas_paginas" referencia las páginas exactas de cada requisito clave.
 - En "recomendacion" da una decisión preliminar basada solo en las bases.
 - Si el texto indica [TEXTO TRUNCADO], adviértelo en "resumen_ejecutivo".
+
+VIABILIDAD bajo la Ley N° 32069 (evalúa solo con las bases; no conoces al postor):
+- "semaforo" y "fundamento_semaforo": viabilidad de la convocatoria para una MYPE con inscripción vigente en el RNP en el capítulo del objeto.
+  VERDE = requisitos proporcionales al objeto y al valor referencial: un postor con experiencia en la especialidad puede postular solo.
+  AMARILLO = la experiencia del postor, el personal clave o el equipamiento exigidos son altos para una MYPE: lo razonable es postular en consorcio.
+  ROJO = no viable: requisitos desproporcionados o que direccionan, plazos imposibles de cumplir o contradicciones graves en las bases.
+  El fundamento debe ser breve y citar páginas.
+- "alerta_regimen" y "fundamento_alerta_regimen": true si las bases o los términos de referencia exigen algo que una persona natural que solo emite recibos por honorarios (RUC 10, rentas de cuarta categoría) no puede cumplir: suministro de bienes o materiales, ejecución de obra, contratación "a todo costo" o comprobante de pago tipo factura. false si es un servicio o consultoría que puede prestar una persona natural.
+- "experiencia_requerida_soles": monto mínimo facturado exigido como experiencia del postor en la especialidad, en soles y como número entero. Si se expresa en veces el valor referencial y este figura en las bases, calcula el monto. Usa 0 si no se exige o no se especifica.
+- "permite_consorcio": SI o NO según lo que digan las bases sobre la participación en consorcio; NO_ESPECIFICADO si no lo indican.
+- "candados_detectados": requisitos que podrían restringir la competencia sin justificación (p. ej. marcas o certificaciones sin «o equivalente», experiencia desproporcionada o limitada a un tipo de entidad, personal o equipamiento excesivo para el objeto, visitas obligatorias) y plazos críticos (consultas y observaciones, presentación de ofertas, plazo de ejecución muy corto). Para cada uno indica el tipo, la página y un sustento breve que el postor podría presentar en la etapa de consultas y observaciones. Lista vacía si no hay.
 Responde únicamente con el JSON del esquema."""
 
 TAREA_BORRADOR = f"""TAREA: Con el análisis de <analisis_bases>, el perfil del personal clave en <cvs_anonimizados> y los datos de <datos_cliente>, elabora un Informe de Viabilidad y un Borrador Técnico de Propuesta:
@@ -111,8 +123,23 @@ ESQUEMA_ANALISIS = _obj({
     "penalidades_y_riesgos": _arr(_obj({"descripcion": S, "nivel": _enum("ALTO", "MEDIO", "BAJO"), "pagina": I})),
     "citas_paginas": _arr(_obj({"requisito": S, "paginas": _arr(I)})),
     "recomendacion": _obj({"decision": _enum("POSTULAR", "EVALUAR_CON_CUIDADO", "NO_POSTULAR"), "fundamento": S}),
+    # Viabilidad Ley N° 32069 (genérica: solo con las bases). El semáforo POR CLIENTE lo calcula
+    # reglas_negocio.evaluar_semaforo, que solo puede empeorar este valor.
+    "semaforo": _enum(*SEMAFOROS),
+    "fundamento_semaforo": S,
+    "alerta_regimen": B,
+    "fundamento_alerta_regimen": S,
+    "experiencia_requerida_soles": I,
+    "permite_consorcio": _enum("SI", "NO", "NO_ESPECIFICADO"),
+    "candados_detectados": _arr(_obj({
+        "descripcion": S,
+        "tipo": _enum("REQUISITO_RESTRICTIVO", "PLAZO_CRITICO", "DIRECCIONAMIENTO", "OTRO"),
+        "pagina": I,
+        "sustento_observacion": S,
+    })),
     "alertas_seguridad": _arr(S),
 })
+MAX_EXPERIENCIA_REQUERIDA = 10**12
 
 _ESTADO = _enum("CUMPLE", "NO_CUMPLE", "POR_VERIFICAR")
 ESQUEMA_BORRADOR = _obj({
@@ -189,6 +216,13 @@ def validar_paginas(dato, paginas_total) -> None:
                 revisar(v, f"{ruta}[{n}]")
 
     revisar(dato, "$")
+
+
+def validar_viabilidad(analisis: dict) -> None:
+    """Reglas que el esquema JSON de la API no puede expresar (sin mínimos numéricos en structured outputs)."""
+    monto = analisis["experiencia_requerida_soles"]
+    if not 0 <= monto <= MAX_EXPERIENCIA_REQUERIDA:
+        raise ErrorEsquema(f"$.experiencia_requerida_soles: monto fuera de rango ({monto})")
 
 
 # =========================================================================== cliente Anthropic
@@ -271,7 +305,8 @@ def analizar_bases_pdf_con_uso(texto_bases: str, *, paginas_total: int = None, c
         raise ErrorIA("No hay texto de bases para analizar.")
     contenido = f"<bases_licitacion>\n{neutralizar_etiquetas(texto_bases)}\n</bases_licitacion>\n\n{TAREA_ANALISIS}"
     analisis, tokens = _llamar(contenido, ESQUEMA_ANALISIS, MAX_TOKENS_ANALISIS, cliente)
-    validar_paginas(analisis, paginas_total)
+    validar_paginas(analisis, paginas_total)  # incluye las páginas de candados_detectados
+    validar_viabilidad(analisis)
     return analisis, tokens
 
 

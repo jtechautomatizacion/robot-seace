@@ -40,9 +40,11 @@ config.CARPETA_CVS = SANDBOX / "cvs_privados"
 config.CARPETA_LOGS = SANDBOX / "logs"
 for carpeta in (config.CARPETA_BORRADORES, config.CARPETA_CVS):
     carpeta.mkdir()
+VERSION_ORIGEN = 0
 if DB_REAL.exists():  # copia consistente de las licitaciones reales
     with sqlite3.connect(f"file:{DB_REAL.as_posix()}?mode=ro", uri=True) as origen, \
             sqlite3.connect(config.DB_PATH) as destino:
+        VERSION_ORIGEN = origen.execute("PRAGMA user_version").fetchone()[0]
         origen.backup(destino)
     destino.close()
     origen.close()
@@ -184,13 +186,29 @@ def main():
     verificar(any("11 dígitos" in t for t in textos(at, "error")), "RUC inválido rechazado")
     widget(at.text_input, "RUC").input("20123456789")
     widget(at.text_area, "Palabras clave").input("puente, supervisión, carretera")
+    at.selectbox(key="nuevo_regimen").set_value("RUC10_RHE")  # inválido para un RUC 20
+    widget(at.button, "Registrar cliente").click()
+    at.run()
+    verificar(any("RUC 20" in t and "recibos por honorarios" in t for t in textos(at, "error")),
+              "RUC 20 + régimen RHE rechazado (una persona jurídica no emite recibos por honorarios)")
+    at.selectbox(key="nuevo_regimen").set_value("RUC20_FACTURA")
+    at.multiselect(key="nuevo_capitulos").set_value(["SERVICIOS", "EJECUCION_OBRAS"])
+    at.number_input(key="nuevo_experiencia").set_value(250_000)
     widget(at.button, "Registrar cliente").click()
     at.run()
     sin_excepciones(at, "registro")
     verificar(any("registrado con 0 créditos" in t for t in textos(at, "success")), "cliente registrado con 0 créditos")
     con = database.abrir()
-    cid = con.execute("SELECT id FROM clientes WHERE ruc = '20123456789'").fetchone()[0]
+    fila = con.execute("SELECT * FROM clientes WHERE ruc = '20123456789'").fetchone()
+    cid = fila["id"]
+    version = con.execute("PRAGMA user_version").fetchone()[0]
     con.close()
+    verificar((fila["regimen_tributario"], fila["capitulos_rnp"], fila["experiencia_acumulada_soles"])
+              == ("RUC20_FACTURA", '["SERVICIOS", "EJECUCION_OBRAS"]', 250_000),
+              "el formulario guarda el perfil Ley 32069 (régimen, capítulos RNP, experiencia)")
+    verificar(version == database.ESQUEMA_VERSION == 2, f"la copia de la base quedó en el esquema v{version}")
+    if VERSION_ORIGEN == 1:
+        verificar(len(list(SANDBOX.glob("prueba.db.bak-*"))) == 1, "migración v1 -> v2 con respaldo previo")
 
     widget(at.number_input, "Créditos a recargar").set_value(10)
     widget(at.button, "Recargar").click()
@@ -307,6 +325,61 @@ def main():
         os.environ.pop("ANTHROPIC_API_KEY", None)
     log = config.CARPETA_LOGS / "panel.log"
     verificar(not log.exists() or "Mamani" not in log.read_text(encoding="utf-8"), "los nombres no quedan en el log")
+
+    print("\n4c) Motor de reglas Ley 32069: semáforo y entidades excluidas")
+    at.run()
+    avisos = textos(at, "success") + textos(at, "warning") + textos(at, "error")
+    verificar(any("Semáforo de viabilidad" in t for t in avisos), "tras el servicio se muestra el semáforo de viabilidad")
+    lic = None
+    con = database.abrir()
+    try:
+        lic = database.obtener_licitacion(con, lic_id)
+        movimientos = len(database.movimientos_de_cliente(con, cid))
+    finally:
+        con.close()
+    cruces_previos = (at.session_state[f"_cruces_{cid}"][0]
+                      if f"_cruces_{cid}" in at.session_state else [])
+    excluir = [lic["entidad"]] + [c["entidad"] for c in cruces_previos[:1]]
+
+    ir_a(at, "👥 Clientes y Recargas")
+    at.selectbox(key="perfil_cliente").set_value(cid)
+    at.run()
+    at.text_area(key=f"perfil_{cid}_entidades").input("\n".join(excluir))
+    widget(at.button, "Guardar perfil").click()
+    at.run()
+    sin_excepciones(at, "perfil")
+    verificar(any("Perfil de Constructora Piloto" in t for t in textos(at, "success")), "perfil Ley 32069 editado desde el panel")
+    con = database.abrir()
+    guardadas = json.loads(database.obtener_cliente(con, cid)["entidades_excluidas"])
+    con.close()
+    verificar(lic["entidad"] in guardadas, f"entidades excluidas guardadas ({len(guardadas)})")
+
+    ir_a(at, "🚀 Entrega de Valor")
+    at.selectbox(key="licitacion_servicio").set_value(lic_id)
+    at.run()
+    docx_antes = len(list((config.CARPETA_BORRADORES / f"cliente_{cid}").glob("*.docx")))
+    servicio("ANALISIS_BASES", "Analizar Bases")
+    sin_excepciones(at, "servicio a entidad excluida")
+    verificar(any("Entidad excluida por regla de impedimento/jurisdicción" in t and "no se cobró" in t
+                  for t in textos(at, "error")), "servicio a una entidad excluida: bloqueado con el motivo")
+    con = database.abrir()
+    try:
+        s, cuadre = creditos.obtener_saldo(cid, con=con), creditos.verificar_cuadre(cid, con=con)
+        verificar(len(database.movimientos_de_cliente(con, cid)) == movimientos and s == 1 and cuadre["cuadra"],
+                  f"sin cobro ni asientos nuevos en el libro mayor (saldo {s})")
+    finally:
+        con.close()
+    verificar(len(list((config.CARPETA_BORRADORES / f"cliente_{cid}").glob("*.docx"))) == docx_antes,
+              "no se generó ningún entregable")
+    if cruces_previos:
+        widget(at.button, "Buscar cruces").click()
+        at.run()
+        verificar(any("descartada(s) por el motor de reglas" in c.value for c in at.caption),
+                  "los cruces de una entidad excluida se descartan y se informan")
+        verificar(cruces_previos[0]["titulo"] not in (at.code[0].value if at.code else ""),
+                  "una convocatoria descartada no aparece en el mensaje de WhatsApp")
+    else:
+        print("  [--] sin cruces recientes en la base copiada: se omite la verificación de cruces descartados")
 
     print("\n5) Libro mayor y exportación")
     ir_a(at, "👥 Clientes y Recargas")

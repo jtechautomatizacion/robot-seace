@@ -19,9 +19,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from backend import config
+from backend import reglas_negocio
 from workers import ocds
 
-ESQUEMA_VERSION = 1
+ESQUEMA_VERSION = 2
 
 ESQUEMA = [
     # ------------------------------------------------------------------ GLOBALES
@@ -140,6 +141,26 @@ ESQUEMA = [
        BEGIN SELECT RAISE(ABORT, 'el id de un cliente no se puede cambiar'); END""",
 ]
 
+# Migraciones incrementales sobre el esquema v1 (ESQUEMA). Una base nueva aplica ESQUEMA y luego todas;
+# una existente se respalda (_respaldar) y aplica solo las pendientes. Cada versión va en su propia
+# transacción junto con el cambio de PRAGMA user_version: o se aplica entera o no se aplica.
+MIGRACIONES = {
+    # v2: perfil del cliente para el motor de reglas de la Ley N° 32069 (backend/reglas_negocio.py)
+    2: [
+        """ALTER TABLE clientes ADD COLUMN regimen_tributario TEXT NOT NULL DEFAULT 'RUC20_FACTURA'
+           CHECK (regimen_tributario IN ('RUC10_RHE', 'RUC20_FACTURA'))""",
+        """ALTER TABLE clientes ADD COLUMN capitulos_rnp TEXT NOT NULL DEFAULT '[]'
+           CHECK (json_valid(capitulos_rnp) AND json_type(capitulos_rnp) = 'array')""",
+        """ALTER TABLE clientes ADD COLUMN experiencia_acumulada_soles INTEGER NOT NULL DEFAULT 0
+           CHECK (experiencia_acumulada_soles >= 0)""",
+        """ALTER TABLE clientes ADD COLUMN entidades_excluidas TEXT NOT NULL DEFAULT '[]'
+           CHECK (json_valid(entidades_excluidas) AND json_type(entidades_excluidas) = 'array')""",
+        # Conservador: un RUC 10 existente se asume RHE (no puede contratar bienes ni obras) hasta que
+        # el operador confirme en su perfil que emite factura. Un RUC 20 nunca emite RHE.
+        "UPDATE clientes SET regimen_tributario = 'RUC10_RHE' WHERE ruc LIKE '10%'",
+    ],
+}
+
 
 # =========================================================================== conexión
 def conectar(db_path=None) -> sqlite3.Connection:
@@ -194,18 +215,40 @@ def _respaldar(con) -> Path:
 
 
 def inicializar(con: sqlite3.Connection) -> None:
-    """Crea el esquema. Si encuentra la base de la Fase 1 (tabla con columna 'ocid'), la respalda
-    y migra sus licitaciones reprocesando raw_json, todo en una sola transacción."""
+    """Deja la base en ESQUEMA_VERSION.
+
+    * Base nueva o de la Fase 1: crea el esquema v1 (_crear_esquema_v1) y aplica todas las migraciones.
+    * Base existente en una versión anterior: respaldo consistente y luego solo las migraciones pendientes.
+    Cada migración vuelve a leer user_version dentro de su transacción (BEGIN IMMEDIATE): si otro proceso
+    (p. ej. el recolector) ya la aplicó, se salta."""
     version = con.execute("PRAGMA user_version").fetchone()[0]
     if version == ESQUEMA_VERSION:
         return
     if version > ESQUEMA_VERSION:
         raise RuntimeError(f"La base tiene esquema v{version}, más nuevo que este código (v{ESQUEMA_VERSION}).")
+    if version == 0:
+        _crear_esquema_v1(con)
+        version = 1
+    else:
+        print(f"Migrando esquema v{version} -> v{ESQUEMA_VERSION}. Respaldo: {_respaldar(con).name}")
+    for destino in range(version + 1, ESQUEMA_VERSION + 1):
+        with transaccion(con):
+            if con.execute("PRAGMA user_version").fetchone()[0] >= destino:
+                continue  # otro proceso la aplicó mientras esperábamos el bloqueo
+            for sql in MIGRACIONES[destino]:
+                con.execute(sql)
+            con.execute(f"PRAGMA user_version = {destino}")
 
+
+def _crear_esquema_v1(con: sqlite3.Connection) -> None:
+    """Crea el esquema v1. Si encuentra la base de la Fase 1 (tabla con columna 'ocid'), la respalda
+    y migra sus licitaciones reprocesando raw_json, todo en una sola transacción."""
     legado = "ocid" in _columnas(con, "licitaciones")
     if legado:
         print(f"Migrando base de la Fase 1. Respaldo: {_respaldar(con).name}")
     with transaccion(con):
+        if con.execute("PRAGMA user_version").fetchone()[0] >= 1:
+            return  # otro proceso ya creó el esquema mientras esperábamos el bloqueo
         filas = []
         if legado:
             filas = con.execute("SELECT raw_json, capturado_en FROM licitaciones").fetchall()
@@ -218,7 +261,7 @@ def inicializar(con: sqlite3.Connection) -> None:
             if capturado_en:  # hora local de la Fase 1 -> UTC, como CURRENT_TIMESTAMP
                 creado = datetime.fromisoformat(capturado_en).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
             upsert_licitacion(con, ocds.parsear_release(json.loads(raw)), creado_en=creado)
-        con.execute(f"PRAGMA user_version = {ESQUEMA_VERSION}")
+        con.execute("PRAGMA user_version = 1")  # las versiones siguientes las aplica MIGRACIONES
     if legado:
         print(f"Migración completa: {len(filas)} licitaciones.")
 
@@ -299,20 +342,45 @@ def guardar_analisis_cache(con, licitacion_id: str, hash_pdf: str, resumen: dict
 
 # =========================================================================== clientes (privado)
 def crear_cliente(con, nombre_empresa: str, ruc: str = None, rubro_palabras_clave: str = None,
-                  monto_minimo: float = 0) -> int:
-    """Crea un cliente con 0 créditos (los créditos se cargan solo con creditos.recargar_creditos)."""
+                  monto_minimo: float = 0, *, regimen_tributario: str = None, capitulos_rnp=None,
+                  experiencia_acumulada_soles=0, entidades_excluidas=None) -> int:
+    """Crea un cliente con 0 créditos (los créditos se cargan solo con creditos.recargar_creditos).
+    Perfil Ley 32069: si no se indica el régimen, se deduce del RUC (10 -> RUC10_RHE, conservador)."""
     nombre_empresa = (nombre_empresa or "").strip()
     if not nombre_empresa:
         raise ValueError("nombre_empresa es obligatorio")
     ruc = (ruc or "").strip() or None
     if ruc is not None and not (len(ruc) == 11 and ruc.isdigit()):
         raise ValueError("El RUC debe tener 11 dígitos")
+    perfil = reglas_negocio.validar_perfil(regimen_tributario or reglas_negocio.regimen_por_defecto(ruc),
+                                           capitulos_rnp or [], experiencia_acumulada_soles,
+                                           entidades_excluidas or [], ruc=ruc)
     with transaccion(con):
         cur = con.execute(
-            "INSERT INTO clientes (nombre_empresa, ruc, rubro_palabras_clave, monto_minimo) VALUES (?, ?, ?, ?)",
-            (nombre_empresa, ruc, rubro_palabras_clave, monto_minimo),
+            """INSERT INTO clientes (nombre_empresa, ruc, rubro_palabras_clave, monto_minimo, regimen_tributario,
+                                     capitulos_rnp, experiencia_acumulada_soles, entidades_excluidas)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (nombre_empresa, ruc, rubro_palabras_clave, monto_minimo, perfil["regimen_tributario"],
+             perfil["capitulos_rnp"], perfil["experiencia_acumulada_soles"], perfil["entidades_excluidas"]),
         )
     return cur.lastrowid
+
+
+def actualizar_perfil_cliente(con, cliente_id: int, *, regimen_tributario: str, capitulos_rnp,
+                              experiencia_acumulada_soles, entidades_excluidas) -> None:
+    """Actualiza el perfil Ley 32069 del cliente. No toca saldo ni libro mayor (los triggers lo vigilan)."""
+    fila = obtener_cliente(con, cliente_id)
+    if fila is None:
+        raise ValueError(f"No existe el cliente {cliente_id}")
+    perfil = reglas_negocio.validar_perfil(regimen_tributario, capitulos_rnp, experiencia_acumulada_soles,
+                                           entidades_excluidas, ruc=fila["ruc"])
+    with transaccion(con):
+        con.execute(
+            """UPDATE clientes SET regimen_tributario = ?, capitulos_rnp = ?, experiencia_acumulada_soles = ?,
+                                   entidades_excluidas = ? WHERE id = ?""",
+            (perfil["regimen_tributario"], perfil["capitulos_rnp"], perfil["experiencia_acumulada_soles"],
+             perfil["entidades_excluidas"], cliente_id),
+        )
 
 
 def obtener_cliente(con, cliente_id: int):
@@ -452,8 +520,8 @@ def documentos_de_licitacion(con, licitacion_id: str) -> list:
 
 def licitaciones_recientes(con, limite: int = 2000) -> list:
     return con.execute(
-        """SELECT id, titulo, descripcion, entidad, departamento, provincia, monto, moneda,
-                  fecha_publicacion, tiene_bases
+        """SELECT id, titulo, descripcion, entidad, entidad_id, departamento, provincia, monto, moneda,
+                  fecha_publicacion, tiene_bases, categoria, metodo
            FROM licitaciones ORDER BY fecha_publicacion DESC LIMIT ?""",
         (int(limite),),
     ).fetchall()

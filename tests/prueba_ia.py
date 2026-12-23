@@ -13,6 +13,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import sys
 import tempfile
 import unittest
@@ -53,6 +54,7 @@ from backend import database  # noqa: E402
 from backend import lector_pdf  # noqa: E402
 from workers import ocds  # noqa: E402
 from backend import privacidad_pii  # noqa: E402
+from backend import reglas_negocio  # noqa: E402
 from backend import servicios  # noqa: E402
 
 # =========================================================================== datos de prueba
@@ -82,8 +84,16 @@ CONSERVAR = ["12 años de experiencia", "15/03/2018 al 20/12/2020", "Residente d
              "MEJORAMIENTO DE LA AV. GRAU", "045-2016-GRP", "2014-2017", "Gobierno Regional de Puno"]
 
 
-def analisis_valido(paginas=3, alertas=None) -> dict:
+def analisis_valido(paginas=3, alertas=None, semaforo="VERDE", alerta_regimen=False, experiencia=500_000,
+                    consorcio="SI", candados=None) -> dict:
     return {
+        "semaforo": semaforo, "fundamento_semaforo": "Requisitos proporcionales al valor referencial (pág. 3).",
+        "alerta_regimen": alerta_regimen,
+        "fundamento_alerta_regimen": "Ejecución de obra a todo costo (pág. 1)." if alerta_regimen else "Servicio de consultoría.",
+        "experiencia_requerida_soles": experiencia, "permite_consorcio": consorcio,
+        "candados_detectados": candados if candados is not None else [
+            {"descripcion": "Exige rodillo de marca específica sin «o equivalente»", "tipo": "REQUISITO_RESTRICTIVO",
+             "pagina": 3, "sustento_observacion": "Solicitar que se acepte equipamiento equivalente."}],
         "resumen_ejecutivo": "Obra vial con plazo ajustado.", "objeto_contratacion": "Mejoramiento de vía",
         "tipo_procedimiento": "Licitación Pública Abreviada", "nomenclatura": "LP-ABR-1-2026", "entidad_convocante": "MUNICIPALIDAD X",
         "valor_referencial_o_cuantia": "S/ 1,000,000.00", "sistema_contratacion": "Precios unitarios",
@@ -483,6 +493,28 @@ class TestCerebroIA(unittest.TestCase):
             cerebro_ia.analizar_bases_pdf("[PÁGINA 1] texto", paginas_total=1,
                                           cliente=ClienteFalso(mensaje(json.dumps(analisis_valido()))))
 
+    def test_prompt_y_esquema_de_viabilidad_ley_32069(self):
+        for campo in ("semaforo", "alerta_regimen", "candados_detectados", "experiencia_requerida_soles", "permite_consorcio"):
+            self.assertIn(campo, cerebro_ia.ESQUEMA_ANALISIS["required"])
+            self.assertIn(f'"{campo}"', cerebro_ia.TAREA_ANALISIS)
+        self.assertEqual(cerebro_ia.ESQUEMA_ANALISIS["properties"]["semaforo"]["enum"], ["VERDE", "AMARILLO", "ROJO"])
+        for texto in ("Ley N° 32069", "consorcio", "recibos por honorarios", "consultas y observaciones"):
+            self.assertIn(texto, cerebro_ia.TAREA_ANALISIS)
+        cliente = ClienteFalso(mensaje(json.dumps(analisis_valido(semaforo="AMARILLO"))))
+        analisis = cerebro_ia.analizar_bases_pdf("[PÁGINA 1] texto", paginas_total=3, cliente=cliente)
+        self.assertEqual((analisis["semaforo"], analisis["candados_detectados"][0]["tipo"]), ("AMARILLO", "REQUISITO_RESTRICTIVO"))
+
+    def test_viabilidad_invalida_se_rechaza(self):
+        candado_inventado = [{"descripcion": "x", "tipo": "PLAZO_CRITICO", "pagina": 99, "sustento_observacion": "y"}]
+        casos = {"semáforo fuera del enum": analisis_valido(semaforo="NARANJA"),
+                 "experiencia negativa": analisis_valido(experiencia=-1),
+                 "alerta no booleana": analisis_valido(alerta_regimen="SI"),
+                 "candado en página inexistente": analisis_valido(candados=candado_inventado)}
+        for caso, datos in casos.items():
+            with self.subTest(caso), self.assertRaises(cerebro_ia.ErrorEsquema):
+                cerebro_ia.analizar_bases_pdf("[PÁGINA 1] texto", paginas_total=3,
+                                              cliente=ClienteFalso(mensaje(json.dumps(datos))))
+
     def test_errores_de_api_traducidos(self):
         errores = [anthropic.APIConnectionError(request=_REQ),
                    anthropic.RateLimitError("limite", response=httpx2.Response(429, request=_REQ), body=None),
@@ -520,6 +552,166 @@ class TestCerebroIA(unittest.TestCase):
         self.assertIn(cerebro_ia.MARCADOR_FIRMA, json.dumps(b, ensure_ascii=False))
 
 
+# =========================================================================== 5b. motor de reglas (Ley 32069)
+LIC_OBRA = {"entidad": "MUNICIPALIDAD PROVINCIAL DE HUANCAYO", "entidad_id": "PE-CONSUCODE-1752",
+            "categoria": "works", "metodo": "Licitación Pública"}
+LIC_SERVICIO = {"entidad": "GOBIERNO REGIONAL JUNÍN", "entidad_id": "PE-CONSUCODE-88",
+                "categoria": "services", "metodo": "Concurso Público Abreviado"}
+
+
+def perfil(**cambios) -> dict:
+    base = {"regimen_tributario": "RUC20_FACTURA", "capitulos_rnp": '["SERVICIOS", "EJECUCION_OBRAS"]',
+            "experiencia_acumulada_soles": 1_000_000, "entidades_excluidas": "[]"}
+    return base | cambios
+
+
+class TestReglasNegocio(unittest.TestCase):
+    def excluye(self, *terminos):
+        return perfil(entidades_excluidas=json.dumps(list(terminos)))
+
+    def test_entidad_excluida_sin_tildes_ni_mayusculas(self):
+        self.assertEqual(reglas_negocio.motivo_descarte(self.excluye("Municipalidad  Provincial de Huáncayo"), LIC_OBRA),
+                         "Entidad excluida por regla de impedimento/jurisdicción")
+
+    def test_entidad_excluida_por_id_ocds(self):
+        self.assertEqual(reglas_negocio.motivo_descarte(self.excluye("pe-consucode-1752"), LIC_OBRA),
+                         reglas_negocio.MOTIVO_ENTIDAD_EXCLUIDA)
+
+    def test_entidad_excluida_solo_palabras_completas(self):
+        for termino in ("Huancay", "Municipalidad Distrital de Huancayo", "CONSUCODE-175"):
+            with self.subTest(termino):
+                self.assertIsNone(reglas_negocio.motivo_descarte(self.excluye(termino), LIC_OBRA))
+
+    def test_rhe_frente_a_bienes_y_obras(self):
+        rhe = perfil(regimen_tributario="RUC10_RHE")
+        casos = [(LIC_OBRA, True), ({**LIC_SERVICIO, "categoria": "goods"}, True), (LIC_SERVICIO, False),
+                 ({"categoria": None, "metodo": "Licitación Pública Abreviada"}, True),  # LP: bienes u obras
+                 ({"categoria": None, "metodo": "Concurso Público"}, False),            # CP: servicios
+                 ({"categoria": None, "metodo": None}, False)]                          # sin datos: no se descarta
+        for lic, descartar in casos:
+            with self.subTest(lic=lic):
+                motivo = reglas_negocio.motivo_descarte(rhe, lic)
+                self.assertEqual(bool(motivo and motivo.startswith(reglas_negocio.MOTIVO_RHE)), descartar, motivo)
+        self.assertIsNone(reglas_negocio.motivo_descarte(perfil(), LIC_OBRA), "RUC20_FACTURA no se descarta")
+
+    def semaforo(self, cliente=None, lic=LIC_SERVICIO, **analisis):
+        return reglas_negocio.evaluar_semaforo(analisis_valido(**analisis), cliente or perfil(), lic)
+
+    def test_semaforo_verde(self):
+        r = self.semaforo(semaforo="VERDE", experiencia=500_000)
+        self.assertEqual((r["semaforo"], r["semaforo_ia"]), ("VERDE", "VERDE"))
+        self.assertTrue(any("cubre la exigida" in m for m in r["motivos"]))
+        self.assertEqual(len(r["candados"]), 1)
+
+    def test_semaforo_amarillo_por_experiencia_viable_en_consorcio(self):
+        r = self.semaforo(perfil(experiencia_acumulada_soles=100_000), semaforo="VERDE", experiencia=500_000, consorcio="SI")
+        self.assertEqual(r["semaforo"], "AMARILLO")
+        self.assertTrue(any("consorcio" in m and "S/ 400,000" in m for m in r["motivos"]), r["motivos"])
+
+    def test_semaforo_rojo_si_falta_experiencia_y_no_hay_consorcio(self):
+        r = self.semaforo(perfil(experiencia_acumulada_soles=100_000), semaforo="VERDE", experiencia=500_000, consorcio="NO")
+        self.assertEqual(r["semaforo"], "ROJO")
+
+    def test_semaforo_rojo_por_regimen_rhe(self):
+        r = self.semaforo(perfil(regimen_tributario="RUC10_RHE"), semaforo="VERDE", alerta_regimen=True)
+        self.assertEqual(r["semaforo"], "ROJO")
+        self.assertTrue(r["alerta_regimen"])
+        self.assertEqual(self.semaforo(semaforo="VERDE", alerta_regimen=True)["semaforo"], "VERDE",
+                         "la alerta de régimen no afecta a quien emite factura")
+
+    def test_las_reglas_nunca_mejoran_el_semaforo_de_la_ia(self):
+        for ia in ("AMARILLO", "ROJO"):
+            with self.subTest(ia=ia):
+                self.assertEqual(self.semaforo(semaforo=ia, experiencia=0)["semaforo"], ia)
+
+    def test_sin_capitulo_rnp_del_objeto(self):
+        r = self.semaforo(perfil(capitulos_rnp='["BIENES"]'), semaforo="VERDE", experiencia=0)
+        self.assertEqual(r["semaforo"], "AMARILLO")
+        self.assertTrue(any("capítulo RNP" in m for m in r["motivos"]))
+
+    def test_analisis_anterior_al_semaforo(self):
+        antiguo = {k: v for k, v in analisis_valido().items() if k not in ("semaforo", "alerta_regimen")}
+        r = reglas_negocio.evaluar_semaforo(antiguo, perfil(), LIC_SERVICIO)
+        self.assertEqual((r["semaforo"], r["semaforo_ia"]), ("AMARILLO", None))
+
+    def test_validar_perfil(self):
+        ok = reglas_negocio.validar_perfil("RUC20_FACTURA", ["Servicios", "BIENES", "servicios"], 1500.6,
+                                           "Muni A, MUNI Á; muni b\n", ruc="20123456789")
+        self.assertEqual(json.loads(ok["capitulos_rnp"]), ["BIENES", "SERVICIOS"])
+        self.assertEqual(json.loads(ok["entidades_excluidas"]), ["Muni A", "muni b"])
+        self.assertEqual(ok["experiencia_acumulada_soles"], 1501)
+        invalidos = [("OTRO", [], 0, "", "20123456789"), ("RUC10_RHE", [], 0, "", "20123456789"),
+                     ("RUC20_FACTURA", ["Minería"], 0, "", None), ("RUC20_FACTURA", [], -1, "", None),
+                     ("RUC20_FACTURA", [], True, "", None), ("RUC20_FACTURA", [], 0, "ab", None),
+                     ("RUC20_FACTURA", [], 0, ",".join(f"Entidad {n}" for n in range(101)), None)]
+        for regimen, caps, exp, ent, ruc in invalidos:
+            with self.subTest(regimen=regimen, caps=caps, exp=exp, ent=ent[:20]), \
+                    self.assertRaises(reglas_negocio.PerfilInvalidoError):
+                reglas_negocio.validar_perfil(regimen, caps, exp, ent, ruc=ruc)
+        self.assertEqual(reglas_negocio.regimen_por_defecto("10456789123"), "RUC10_RHE")
+        self.assertEqual(reglas_negocio.regimen_por_defecto("20123456789"), "RUC20_FACTURA")
+
+
+class TestMigracionV2(unittest.TestCase):
+    def test_migra_v1_con_respaldo_sin_tocar_el_libro_mayor(self):
+        ruta = SANDBOX / "migracion_v1.db"
+        con = database.conectar(ruta)
+        with database.transaccion(con):  # base v1 tal como estaba antes de este cambio
+            for sql in database.ESQUEMA:
+                con.execute(sql)
+            con.execute("PRAGMA user_version = 1")
+            con.execute("INSERT INTO clientes (nombre_empresa, ruc) VALUES ('Persona Natural', '10456789123'), "
+                        "('Empresa S.A.C.', '20123456780')")
+        creditos.recargar_creditos(1, 7, "Recarga en v1", con=con)
+        con.close()
+
+        con = database.abrir(ruta)
+        try:
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 2)
+            filas = {f["ruc"]: f for f in database.listar_clientes(con)}
+            self.assertEqual(filas["10456789123"]["regimen_tributario"], "RUC10_RHE", "RUC 10 existente: RHE (conservador)")
+            self.assertEqual(filas["20123456780"]["regimen_tributario"], "RUC20_FACTURA")
+            for f in filas.values():
+                self.assertEqual((f["capitulos_rnp"], f["experiencia_acumulada_soles"], f["entidades_excluidas"]), ("[]", 0, "[]"))
+            self.assertEqual(creditos.obtener_saldo(1, con=con), 7)
+            self.assertEqual(len(database.movimientos_de_cliente(con, 1)), 1)
+            self.assertTrue(creditos.verificar_cuadre(1, con=con)["cuadra"])
+            respaldos = list(SANDBOX.glob("migracion_v1.db.bak-*"))
+            self.assertEqual(len(respaldos), 1, "respaldo antes de migrar")
+            with sqlite3.connect(respaldos[0]) as copia:
+                self.assertEqual(copia.execute("PRAGMA user_version").fetchone()[0], 1)
+            copia.close()
+            for sql in ("UPDATE movimientos_creditos SET cantidad = 99",  # los triggers siguen vigentes
+                        "UPDATE clientes SET regimen_tributario = 'RUC30_OTRO'",
+                        "UPDATE clientes SET capitulos_rnp = '{\"x\": 1}'",
+                        "UPDATE clientes SET entidades_excluidas = 'no es json'",
+                        "UPDATE clientes SET experiencia_acumulada_soles = -1"):
+                with self.subTest(sql=sql), self.assertRaises(sqlite3.DatabaseError):
+                    con.execute(sql)
+        finally:
+            con.close()
+        database.abrir(ruta).close()  # idempotente: ya está en v2, no migra ni respalda otra vez
+        self.assertEqual(len(list(SANDBOX.glob("migracion_v1.db.bak-*"))), 1)
+
+    def test_base_nueva_nace_en_v2(self):
+        con = database.abrir(SANDBOX / "nueva_v2.db")
+        try:
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], database.ESQUEMA_VERSION)
+            cid = database.crear_cliente(con, "Nueva S.A.C.", "20111222333", capitulos_rnp=["Servicios"],
+                                         experiencia_acumulada_soles=250_000, entidades_excluidas="Muni Uno, Muni Dos")
+            database.actualizar_perfil_cliente(con, cid, regimen_tributario="RUC20_FACTURA", capitulos_rnp=["BIENES"],
+                                               experiencia_acumulada_soles=300_000, entidades_excluidas=["Muni Tres"])
+            fila = database.obtener_cliente(con, cid)
+            self.assertEqual((fila["capitulos_rnp"], fila["experiencia_acumulada_soles"], fila["entidades_excluidas"]),
+                             ('["BIENES"]', 300_000, '["Muni Tres"]'))
+            self.assertEqual(fila["creditos_disponibles"], 0, "editar el perfil no toca el saldo")
+            with self.assertRaises(reglas_negocio.PerfilInvalidoError):
+                database.actualizar_perfil_cliente(con, cid, regimen_tributario="RUC10_RHE", capitulos_rnp=[],
+                                                   experiencia_acumulada_soles=0, entidades_excluidas=[])
+        finally:
+            con.close()
+
+
 # =========================================================================== 6. integración
 class TestIntegracionServicios(unittest.TestCase):
     PDF = crear_pdf(["Bases de la LP-ABR-1-2026. Requisitos de calificación. " * 5] * 3)
@@ -528,11 +720,13 @@ class TestIntegracionServicios(unittest.TestCase):
     def setUpClass(cls):
         cls.con = database.abrir()
         with database.transaccion(cls.con):
-            for n, url in ((1, URL_OK), (2, URL_OK), (3, "http://inseguro.example/bases.pdf")):
+            for n, url, categoria, entidad in ((1, URL_OK, "works", "MUNICIPALIDAD X"), (2, URL_OK, "works", "MUNICIPALIDAD X"),
+                                               (3, "http://inseguro.example/bases.pdf", "works", "MUNICIPALIDAD X"),
+                                               (4, URL_OK, "services", "GOBIERNO REGIONAL DE JUNÍN")):
                 database.upsert_licitacion(cls.con, ocds.parsear_release({
-                    "ocid": f"ocds-test-{n}", "date": "2026-12-10T10:00:00-05:00", "buyer": {"id": "E1", "name": "MUNICIPALIDAD X"},
+                    "ocid": f"ocds-test-{n}", "date": "2026-12-10T10:00:00-05:00", "buyer": {"id": f"E{n}", "name": entidad},
                     "tender": {"title": f"LP-ABR-{n}-2026", "description": "Mejoramiento de vía", "datePublished": "2026-12-10T10:00:00-05:00",
-                               "value": {"amount": 1_000_000, "currency": "PEN"},
+                               "mainProcurementCategory": categoria, "value": {"amount": 1_000_000, "currency": "PEN"},
                                "documents": [{"id": "d1", "url": url, "format": "pdf", "documentType": "biddingDocuments",
                                               "title": "Bases Administrativas"}]}}))
         cls.cid = database.crear_cliente(cls.con, "Constructora Prueba S.A.C.", "20123456789", "obras, vías")
@@ -773,6 +967,76 @@ class TestIntegracionServicios(unittest.TestCase):
         r = servicios.ejecutar_servicio(self.con, self.cid, "ocds-test-1", "ANALISIS_BASES", pdf_bases=parcial)
         self.assertTrue(any("1 de 4 página(s)" in a for a in r.avisos), r.avisos)
         self.assertEqual(self.saldo(), s0 - 1)
+
+    # ---- motor de reglas (Ley 32069): descarte pre-IA y semáforo por cliente
+    def nuevo_cliente(self, nombre, ruc, **perfil_cliente):
+        cid = database.crear_cliente(self.con, nombre, ruc, "mejoramiento", **perfil_cliente)
+        creditos.recargar_creditos(cid, 10, "Recarga de prueba", con=self.con)
+        return cid
+
+    def test_8h_entidad_excluida_no_cobra_ni_gasta_tokens(self):
+        cid = self.nuevo_cliente("Consultora Vinculada S.A.C.", "20999888777",
+                                 entidades_excluidas="Municipálidad  x, Gobierno Regional de Puno")
+        movimientos = len(database.movimientos_de_cliente(self.con, cid))
+        for modo_real in (False, True):
+            if modo_real:
+                self.modo_real()
+            for tipo in ("ANALISIS_BASES", "BORRADOR_WORD"):
+                with self.subTest(modo_real=modo_real, tipo=tipo), self.assertRaisesRegex(
+                        servicios.ServicioError, r"^Entidad excluida por regla de impedimento/jurisdicción\..*no se cobró"):
+                    servicios.ejecutar_servicio(self.con, cid, "ocds-test-1", tipo, pdf_bases=self.PDF)
+        self.assertEqual(creditos.obtener_saldo(cid, con=self.con), 10, "saldo intacto")
+        self.assertEqual(len(database.movimientos_de_cliente(self.con, cid)), movimientos, "sin asientos en el libro mayor")
+        self.assertEqual(self.cliente.llamadas, [], "0 tokens: no se llamó a Claude")
+        self.assertEqual(self.descargas, 0, "ni siquiera se intentó descargar las bases")
+
+        cruces, descartadas = servicios.cruces_y_descartes(self.con, database.obtener_cliente(self.con, cid), dias=3650)
+        self.assertEqual([c["id"] for c in cruces], ["ocds-test-4"], "solo queda la entidad no excluida")
+        self.assertEqual({d["motivo_descarte"] for d in descartadas}, {reglas_negocio.MOTIVO_ENTIDAD_EXCLUIDA})
+        self.assertNotIn("LP-ABR-1-2026", servicios.texto_mensaje(self.con, database.obtener_cliente(self.con, cid), cruces))
+        ruta_log = config.CARPETA_LOGS / "panel.log"
+        log = ruta_log.read_text(encoding="utf-8") if ruta_log.exists() else ""
+        self.assertIn("descartado por reglas de negocio", log, "el descarte queda auditado en el log…")
+        self.assertNotIn("Gobierno Regional de Puno", log, "…pero sin los nombres de las entidades excluidas")
+
+    def test_8i_rhe_frente_a_obra_no_cobra(self):
+        cid = self.nuevo_cliente("Ing. Consultor Independiente", "10456789123")  # RUC 10 -> RHE por defecto
+        self.assertEqual(database.obtener_cliente(self.con, cid)["regimen_tributario"], "RUC10_RHE")
+        self.modo_real()
+        with self.assertRaisesRegex(servicios.ServicioError, r"recibos por honorarios.*obra.*no se cobró"):
+            servicios.ejecutar_servicio(self.con, cid, "ocds-test-1", "ANALISIS_BASES")
+        self.assertEqual((creditos.obtener_saldo(cid, con=self.con), self.cliente.llamadas, self.descargas), (10, [], 0))
+        cruces, descartadas = servicios.cruces_y_descartes(self.con, database.obtener_cliente(self.con, cid), dias=3650)
+        self.assertEqual([c["id"] for c in cruces], ["ocds-test-4"], "el servicio sí pasa")
+        self.assertEqual(len(descartadas), 3)
+
+    def test_8j_semaforo_por_cliente_con_cache_compartida(self):
+        self.modo_real()
+        bases = crear_pdf([TEXTO_BASES + " Servicio de supervisión."] * 3)
+        self.cliente.respuestas = [mensaje(json.dumps(analisis_valido(semaforo="VERDE", experiencia=500_000, consorcio="SI")))]
+        con_experiencia = self.nuevo_cliente("Supervisora Grande S.A.C.", "20555666777", capitulos_rnp=["SERVICIOS"],
+                                             experiencia_acumulada_soles=800_000)
+        sin_experiencia = self.nuevo_cliente("Supervisora Nueva S.A.C.", "20555666778", capitulos_rnp=["SERVICIOS"],
+                                             experiencia_acumulada_soles=100_000)
+        r1 = servicios.ejecutar_servicio(self.con, con_experiencia, "ocds-test-4", "ANALISIS_BASES", pdf_bases=bases)
+        r2 = servicios.ejecutar_servicio(self.con, sin_experiencia, "ocds-test-4", "ANALISIS_BASES", pdf_bases=bases)
+        self.assertEqual(len(self.cliente.llamadas), 1, "el 2° cliente reutiliza el análisis (mismo PDF): 0 tokens")
+        self.assertTrue(r2.desde_cache)
+        self.assertEqual((r1.semaforo["semaforo"], r2.semaforo["semaforo"]), ("VERDE", "AMARILLO"),
+                         "mismo análisis, semáforo distinto según el perfil de cada cliente")
+        celdas = [c.text for t in self.abrir_docx(r1.contenido).tables for fila in t.rows for c in fila.cells]
+        self.assertIn("SEMÁFORO: VERDE", celdas)
+        self.assertIn("Exige rodillo de marca específica sin «o equivalente»", celdas, "candados en el Word")
+        guardado = json.loads(self.cache("ocds-test-4")["resumen_json"])
+        self.assertNotIn("Supervisora", json.dumps(guardado, ensure_ascii=False), "la caché global no guarda datos del cliente")
+
+        # ROJO: los TDR exigen factura / materiales a todo costo y el cliente solo emite RHE
+        rhe = self.nuevo_cliente("Consultora RHE", "10777888999")
+        self.cliente.respuestas = [mensaje(json.dumps(analisis_valido(semaforo="VERDE", alerta_regimen=True)))]
+        r3 = servicios.ejecutar_servicio(self.con, rhe, "ocds-test-4", "ANALISIS_BASES",
+                                         pdf_bases=crear_pdf([TEXTO_BASES + " Suministro a todo costo."] * 3))
+        self.assertEqual(r3.semaforo["semaforo"], "ROJO")
+        self.assertTrue(any("RUC 10 RHE" in m for m in r3.semaforo["motivos"]))
 
     def test_99_libro_mayor_cuadra(self):
         cuadre = creditos.verificar_cuadre(self.cid, con=self.con)

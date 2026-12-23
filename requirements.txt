@@ -5,5 +5,6 @@ pandas>=2.2
 openpyxl>=3.1          # exportar estados de cuenta a Excel
 tzdata>=2024.1         # zona horaria America/Lima en Windows (zoneinfo)
 anthropic>=2.21,<3     # SDK oficial (API 2026-10-21: no admite temperature)
+google-genai>=3.12,<4  # SDK oficial de Gemini (PROVEEDOR_IA=gemini: solo análisis de bases públicas)
 pymupdf>=1.24          # extracción de texto de PDFs (import pymupdf)
 httpx>=0.25            # descarga blindada de bases (streaming + límites)

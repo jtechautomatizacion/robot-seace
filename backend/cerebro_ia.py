@@ -1,4 +1,11 @@
-"""cerebro_ia.py - Motor de análisis con Claude (SDK oficial `anthropic` 2.x).
+"""cerebro_ia.py - Motor de análisis con IA: Claude (SDK `anthropic` 2.x) o Gemini (SDK `google-genai`).
+
+Proveedor según config.proveedor_ia() (PROVEEDOR_IA). Los dos comparten EXACTAMENTE el mismo system prompt,
+las mismas etiquetas delimitadoras y la misma validación local: cada proveedor solo devuelve (texto, tokens)
+y el parseo y la validación del JSON son comunes (_parsear).
+Gemini (nivel gratuito): solo análisis de bases públicas. Sus términos permiten a Google usar y revisar lo
+enviado y piden no enviar datos personales o confidenciales, así que generar_borrador_propuesta (CVs y datos
+del cliente) se rechaza con ese proveedor.
 
 Defensas contra prompt injection indirecto (los PDF del SEACE y los CVs son entrada no confiable):
     1. System prompt: el contenido dentro de <bases_licitacion>, <cvs_anonimizados>, <analisis_bases>
@@ -9,12 +16,13 @@ Defensas contra prompt injection indirecto (los PDF del SEACE y los CVs son entr
        local (tipos, campos, enums, páginas citadas dentro del rango real del PDF).
     4. Los CVs solo salen anonimizados: verificación fail-closed antes de cada envío.
 
-Sin `temperature`: la API (versión 2026-10-21, SDK 2.x) la rechaza en todos los modelos. La precisión
+Sin `temperature` en Claude: la API (versión 2026-10-21, SDK 2.x) la rechaza en todos los modelos. La precisión
 factual se busca con el esquema estricto, la regla "NO ESPECIFICADO EN LAS BASES" y las citas de página.
 """
 import copy
 import json
 import re
+import time
 
 from backend import config
 from backend import privacidad_pii
@@ -26,6 +34,12 @@ NO_ESPECIFICADO = "NO ESPECIFICADO EN LAS BASES"
 MAX_TOKENS_ANALISIS = 32_000
 MAX_TOKENS_BORRADOR = 48_000
 MAX_CARACTERES_CVS = 120_000
+MAX_TOKENS_GEMINI = 65_536      # salida máxima de gemini-2.5-flash (incluye el razonamiento interno)
+TIMEOUT_GEMINI_MS = 600_000
+REINTENTOS_GEMINI = 3           # solo ante errores 5xx o de red; un 429 (cuota gratuita) no se reintenta
+MENSAJE_BORRADOR_GEMINI = (
+    "El borrador envía CVs anonimizados y datos del cliente. Con Gemini (nivel gratuito) Google puede usar y revisar "
+    "lo enviado, así que no se usa para datos de clientes (Ley N° 29733). Usa PROVEEDOR_IA=anthropic para borradores.")
 
 
 class ErrorIA(Exception):
@@ -225,28 +239,56 @@ def validar_viabilidad(analisis: dict) -> None:
         raise ErrorEsquema(f"$.experiencia_requerida_soles: monto fuera de rango ({monto})")
 
 
-# =========================================================================== cliente Anthropic
+# =========================================================================== proveedores
 def verificar_disponible() -> None:
-    """Comprueba (antes de cobrar) que el modo IA real puede funcionar."""
+    """Comprueba (antes de cobrar) que el proveedor de IA real configurado puede funcionar."""
     try:
-        import anthropic  # noqa: F401
+        proveedor = config.proveedor_ia()
+    except config.ConfiguracionError as e:
+        raise ErrorIA(str(e)) from None
+    libreria, variable = {"gemini": ("google.genai", "GEMINI_API_KEY")}.get(proveedor, ("anthropic", "ANTHROPIC_API_KEY"))
+    try:
+        __import__(libreria)
         import pymupdf  # noqa: F401
     except ImportError as e:
         raise ErrorIA(f"Falta una librería para la IA real ({e.name}). Ejecuta: pip install -r requirements.txt") from None
     try:
-        config.secreto("ANTHROPIC_API_KEY")
+        config.secreto(variable)
     except config.ConfiguracionError:
-        raise ErrorIA("Falta ANTHROPIC_API_KEY en .env.") from None
+        raise ErrorIA(f"Falta {variable} en .env (PROVEEDOR_IA={proveedor}).") from None
 
 
+def _parsear(texto, esquema: dict) -> dict:
+    """Común a todos los proveedores: JSON + validación local estricta contra el esquema."""
+    if not texto:
+        raise ErrorIA("La IA no devolvió contenido.")
+    try:
+        datos = json.loads(texto)
+    except json.JSONDecodeError:
+        raise ErrorEsquema("La respuesta de la IA no es JSON válido.") from None
+    validar_esquema(datos, esquema)
+    return datos
+
+
+def _llamar(contenido_usuario: str, esquema: dict, max_tokens: int, cliente=None) -> tuple:
+    """Llama al proveedor configurado (Gemini si PROVEEDOR_IA=gemini; Claude en otro caso: servicios nunca llega
+    aquí en modo simulado). Devuelve (dict validado, tokens usados)."""
+    if config.proveedor_ia() == "gemini":
+        texto, tokens = _llamar_gemini(contenido_usuario, esquema, cliente)
+    else:
+        texto, tokens = _llamar_anthropic(contenido_usuario, esquema, max_tokens, cliente)
+    return _parsear(texto, esquema), tokens
+
+
+# ----------------------------------------------------------------------------------------- Claude
 def crear_cliente():
     import anthropic
 
     return anthropic.Anthropic(api_key=config.secreto("ANTHROPIC_API_KEY"), max_retries=3, timeout=900.0)
 
 
-def _llamar(contenido_usuario: str, esquema: dict, max_tokens: int, cliente=None) -> tuple:
-    """Una llamada en streaming con salida JSON estricta. Devuelve (dict validado, tokens usados)."""
+def _llamar_anthropic(contenido_usuario: str, esquema: dict, max_tokens: int, cliente=None) -> tuple:
+    """Una llamada en streaming con salida JSON estricta. Devuelve (texto, tokens usados)."""
     import anthropic
 
     cliente = cliente or crear_cliente()
@@ -280,22 +322,115 @@ def _llamar(contenido_usuario: str, esquema: dict, max_tokens: int, cliente=None
         raise ErrorIA("No se pudo conectar con la API de Anthropic (red o tiempo de espera).") from None
 
     uso = getattr(mensaje, "usage", None)
-    tokens = (getattr(uso, "input_tokens", 0) or 0) + (getattr(uso, "output_tokens", 0) or 0)
-    logger().info("Llamada IA modelo=%s request_id=%s stop=%s tokens=%s",
-                  modelo, getattr(mensaje, "_request_id", "-"), mensaje.stop_reason, tokens)
+    entrada, salida = (getattr(uso, "input_tokens", 0) or 0), (getattr(uso, "output_tokens", 0) or 0)
+    logger().info("Llamada IA proveedor=anthropic modelo=%s request_id=%s stop=%s tokens_entrada=%s tokens_salida=%s tokens=%s",
+                  modelo, getattr(mensaje, "_request_id", "-"), mensaje.stop_reason, entrada, salida, entrada + salida)
     if mensaje.stop_reason == "refusal":
         raise ErrorIA("El modelo declinó procesar el documento.")
     if mensaje.stop_reason == "max_tokens":
         raise ErrorIA("La respuesta de la IA superó el límite de tokens y quedó incompleta.")
-    texto = next((b.text for b in mensaje.content if getattr(b, "type", None) == "text"), None)
-    if not texto:
-        raise ErrorIA("La IA no devolvió contenido.")
+    return next((b.text for b in mensaje.content if getattr(b, "type", None) == "text"), None), entrada + salida
+
+
+# ----------------------------------------------------------------------------------------- Gemini
+def _dormir(segundos: float) -> None:  # las pruebas lo sustituyen para no esperar
+    time.sleep(segundos)
+
+
+def _sin_clave(texto) -> str:
+    """Quita la clave de Gemini (y cualquier clave de Google 'AIza…') de un texto antes de registrarlo."""
+    texto = str(texto or "")
     try:
-        datos = json.loads(texto)
-    except json.JSONDecodeError:
-        raise ErrorEsquema("La respuesta de la IA no es JSON válido.") from None
-    validar_esquema(datos, esquema)
-    return datos, tokens
+        texto = texto.replace(config.secreto("GEMINI_API_KEY"), "***")
+    except config.ConfiguracionError:
+        pass
+    return re.sub(r"AIza[0-9A-Za-z_\-]{20,}", "AIza***", texto)[:300]
+
+
+def crear_cliente_gemini():
+    from google import genai
+    from google.genai import types
+
+    # Sin reintentos del SDK: los hace _llamar_gemini (solo 5xx y red) para no gastar cuota con un 429.
+    return genai.Client(api_key=config.secreto("GEMINI_API_KEY"),
+                        http_options=types.HttpOptions(timeout=TIMEOUT_GEMINI_MS,
+                                                       retry_options=types.HttpRetryOptions(attempts=1)))
+
+
+def _errores_de_red() -> tuple:
+    clases = [OSError, TimeoutError]
+    for modulo in ("httpx", "httpx2"):
+        try:
+            clases.append(__import__(modulo).TransportError)
+        except (ImportError, AttributeError):
+            pass
+    return tuple(clases)
+
+
+def _error_gemini(e, modelo: str) -> ErrorIA:
+    """APIError de google-genai -> mensaje limpio para el operador (nunca el detalle crudo ni la clave)."""
+    codigo = getattr(e, "code", 0) or 0
+    detalle = f"{getattr(e, 'status', '') or ''} {getattr(e, 'message', '') or ''}".lower()
+    if codigo == 429:
+        return ErrorIA("Se alcanzó el límite del nivel gratuito de Gemini (solicitudes por minuto o por día). "
+                       "Reintenta más tarde.")
+    if codigo in (401, 403) or "api key" in detalle or "api_key" in detalle:
+        return ErrorIA("GEMINI_API_KEY es inválida, fue revocada o no tiene permiso para este modelo.")
+    if codigo == 404:
+        return ErrorIA(f"El modelo '{modelo}' no está disponible en Gemini (revisa GEMINI_MODEL).")
+    if 400 <= codigo < 500:
+        return ErrorIA(f"Gemini rechazó la solicitud (HTTP {codigo}). Detalle en logs/panel.log.")
+    return ErrorIA(f"Error del servicio de Gemini (HTTP {codigo}). Reintenta más tarde.")
+
+
+def _llamar_gemini(contenido_usuario: str, esquema: dict, cliente=None) -> tuple:
+    """generate_content con response_mime_type JSON y el MISMO esquema estricto (response_json_schema).
+    Reintenta con espera exponencial ante 5xx o red; registra tokens de entrada, salida y razonamiento.
+    Devuelve (texto, tokens totales)."""
+    from google.genai import errors, types
+
+    cliente = cliente or crear_cliente_gemini()
+    modelo = config.modelo_gemini()
+    ajustes = types.GenerateContentConfig(system_instruction=SYSTEM_PROMPT, response_mime_type="application/json",
+                                         response_json_schema=esquema, max_output_tokens=MAX_TOKENS_GEMINI)
+    red = _errores_de_red()
+    for intento in range(1, REINTENTOS_GEMINI + 1):
+        try:
+            respuesta = cliente.models.generate_content(model=modelo, contents=contenido_usuario, config=ajustes)
+            break
+        except errors.APIError as e:
+            codigo = getattr(e, "code", 0) or 0
+            logger().warning("Gemini devolvió error modelo=%s http=%s estado=%s intento=%s detalle=%s", modelo, codigo,
+                             getattr(e, "status", "-"), intento, _sin_clave(getattr(e, "message", "")))
+            if codigo >= 500 and intento < REINTENTOS_GEMINI:
+                _dormir(2.0 ** intento)
+                continue
+            raise _error_gemini(e, modelo) from None
+        except red as e:
+            logger().warning("Gemini: fallo de red (%s) intento=%s", type(e).__name__, intento)
+            if intento < REINTENTOS_GEMINI:
+                _dormir(2.0 ** intento)
+                continue
+            raise ErrorIA("No se pudo conectar con la API de Gemini (red o tiempo de espera).") from None
+
+    uso = getattr(respuesta, "usage_metadata", None)
+    entrada = getattr(uso, "prompt_token_count", 0) or 0
+    salida = getattr(uso, "candidates_token_count", 0) or 0
+    razonamiento = getattr(uso, "thoughts_token_count", 0) or 0
+    total = getattr(uso, "total_token_count", 0) or (entrada + salida + razonamiento)
+    candidatos = getattr(respuesta, "candidates", None) or []
+    fin = getattr(candidatos[0], "finish_reason", None) if candidatos else None
+    fin = getattr(fin, "name", fin) or "-"
+    bloqueo = getattr(getattr(respuesta, "prompt_feedback", None), "block_reason", None)
+    logger().info("Llamada IA proveedor=gemini modelo=%s fin=%s tokens_entrada=%s tokens_salida=%s "
+                  "tokens_razonamiento=%s tokens=%s", modelo, fin, entrada, salida, razonamiento, total)
+    if bloqueo:
+        raise ErrorIA("Gemini bloqueó el documento con sus filtros de seguridad. Revisa las bases a mano.")
+    if fin == "MAX_TOKENS":
+        raise ErrorIA("La respuesta de la IA superó el límite de tokens y quedó incompleta.")
+    if fin not in ("STOP", "-", "FINISH_REASON_UNSPECIFIED"):
+        raise ErrorIA(f"Gemini no completó la respuesta ({fin}).")
+    return getattr(respuesta, "text", None), total
 
 
 # =========================================================================== funciones públicas
@@ -339,7 +474,10 @@ def generar_borrador_propuesta(analisis_json: dict, texto_cvs_anonimizados: str,
     """Informe de Viabilidad + Borrador Técnico de Propuesta (JSON validado).
 
     Devuelve un dict (no texto libre) para poder maquetar tablas limpias en Word.
-    Fail-closed: si los CVs todavía contienen PII detectable, no se envía nada."""
+    Fail-closed: si los CVs todavía contienen PII detectable, no se envía nada.
+    Nunca con Gemini (nivel gratuito): ver MENSAJE_BORRADOR_GEMINI."""
+    if config.proveedor_ia() == "gemini":
+        raise ErrorIA(MENSAJE_BORRADOR_GEMINI)
     texto_cvs = (texto_cvs_anonimizados or "")[:MAX_CARACTERES_CVS]
     residuales = privacidad_pii.verificar_sin_pii(texto_cvs, nombres_ocultos)
     if residuales:

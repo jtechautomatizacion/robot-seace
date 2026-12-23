@@ -474,10 +474,20 @@ def libro_mayor(con, clientes) -> None:
 # =========================================================================== Módulo 3
 def modulo_entrega(con) -> None:
     st.header("🚀 Centro de Entrega de Valor")
+    try:
+        proveedor = config.proveedor_ia()
+    except config.ConfiguracionError as e:
+        proveedor = "mock"
+        st.error(f"{e} Mientras tanto la IA queda en modo simulado.")
     if config.ia_simulada():
-        st.warning("Modo IA **simulado**: se generan documentos de prueba sin llamar a la API (MOCK_IA o sin ANTHROPIC_API_KEY).")
+        st.warning("Modo IA **simulado**: se generan documentos de prueba sin llamar a ninguna API (PROVEEDOR_IA=mock, "
+                   "o MOCK_IA / sin ANTHROPIC_API_KEY si PROVEEDOR_IA está vacío).")
     else:
-        st.info(f"Modo IA **real** con `{config.modelo_claude()}`: se usan las bases que subas (o, si no subes ninguna, "
+        if proveedor == "gemini":
+            st.warning("**Gemini (nivel gratuito):** solo análisis de bases públicas. Google puede usar y revisar lo "
+                       "enviado, así que los borradores con CVs y datos del cliente están deshabilitados (Ley N° 29733).")
+        st.info(f"Modo IA **real** con {config.NOMBRES_PROVEEDOR[proveedor]} `{config.modelo_ia()}`: se usan las bases "
+                "que subas (o, si no subes ninguna, "
                 "se intenta descargarlas del SEACE) y los CVs se anonimizan localmente antes de enviarse a la API.")
     cliente = selector_cliente(con, "entrega_cliente", solo_activos=True)
     if cliente is None:
@@ -748,7 +758,8 @@ def main() -> None:
         modulo = st.radio("Módulo", list(MODULOS), label_visibility="collapsed")
         st.divider()
         st.caption(f"🕒 {ahora_lima():%d/%m/%Y %H:%M} (Lima)")
-        st.caption("🧠 IA: " + ("simulada" if config.ia_simulada() else "real"))
+        st.caption("🧠 IA: " + ("simulada" if config.ia_simulada()
+                               else f"{config.NOMBRES_PROVEEDOR[config.proveedor_ia()]} ({config.modelo_ia()})"))
         if st.button("🚪 Cerrar Sesión", width="stretch"):
             auth.cerrar_sesion()
             st.rerun()

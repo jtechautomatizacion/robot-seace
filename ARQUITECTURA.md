@@ -16,7 +16,7 @@ flowchart TB
         OCDS["API OCDS del OECE<br/>(licitaciones públicas)"]
         SEACE["prod1.seace.gob.pe<br/>(PDF de bases; suele dar 403)"]
         OPER_PDF["PDF subido por el operador<br/>(bases / CVs)"]
-        CLAUDE["API de Anthropic<br/>(Claude, JSON con esquema estricto)"]
+        CLAUDE["API de Anthropic (Claude) o de Google (Gemini 2.5 Flash, solo bases públicas)<br/>(JSON con esquema estricto)"]
         MSG["Telegram Bot API / webhook (n8n)<br/>(salida de alertas)"]
     end
 
@@ -97,7 +97,7 @@ sequenceDiagram
     participant S as servicios.ejecutar_servicio
     participant L as lector_pdf
     participant C as creditos
-    participant IA as cerebro_ia → Claude
+    participant IA as cerebro_ia → Claude / Gemini
     participant DB as SQLite
 
     Op->>S: Analizar bases / Borrador (+ PDF opcional)
@@ -160,8 +160,13 @@ sequenceDiagram
 ### 4.1 Estado honesto (dic-2026)
 
 - ✅ Panel, libro mayor, recolector, análisis y borradores con IA (probados con un cliente Anthropic falso).
-- ⚠️ **La API real de Claude aún no se ha probado con una clave real.** Primera prueba: una sola licitación,
-  con su costo y sus tokens registrados.
+- ✅ **Proveedor Gemini 2.5 Flash** (`PROVEEDOR_IA=gemini`, nivel gratuito) integrado para la primera prueba real
+  sin gastar saldo de Anthropic. Solo analiza bases públicas: los borradores con CVs se bloquean (términos del nivel
+  gratuito y Ley N° 29733). Probado con un cliente falso que usa los tipos reales de `google-genai`.
+- ⚠️ **Ninguna IA real se ha probado aún con una clave real.** Primera prueba: una sola licitación con Gemini,
+  revisando tokens (`tokens_entrada`, `tokens_salida`, `tokens_razonamiento` en `data/logs/panel.log`) y la calidad del
+  análisis frente a las bases. Los análisis de Gemini quedan en la caché por SHA-256 y se reutilizan aunque luego se
+  cambie a Claude (el Word indica el motor).
 - ✅ **Alertas automáticas (Fase 1, §4.3) implementadas** en `workers/alertador.py`: Telegram y webhook genérico
   (WhatsApp vía n8n), probadas con una capa HTTP falsa.
 - ⚠️ **Aún no se han enviado alertas reales.** Primera prueba: `--dry-run`, luego un solo cliente de confianza

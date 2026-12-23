@@ -384,7 +384,7 @@ def _obtener_analisis(con, lic, pdf=None, texto=None) -> tuple:
         texto = lector_pdf.validar_texto_extraible(pdf.datos)
     analisis, tokens = cerebro_ia.analizar_bases_pdf_con_uso(texto.texto, paginas_total=texto.paginas_total)
     manual = pdf.url_final == lector_pdf.ORIGEN_MANUAL
-    analisis["_metadatos"] = {"simulado": False, "modelo": config.modelo_claude(),
+    analisis["_metadatos"] = {"simulado": False, "proveedor": config.proveedor_ia(), "modelo": config.modelo_ia(),
                               "origen": "subida manual" if manual else "descarga automática",
                               "documento": "Bases subidas por el operador" if manual
                               else (documento_bases(con, lic["id"]) or {"titulo": "Bases"})["titulo"],
@@ -503,6 +503,13 @@ def _seccion_viabilidad(doc, cliente, semaforo: dict) -> None:
              _pag(c.get("pagina"))] for c in semaforo["candados"]])
 
 
+def _motor(meta: dict) -> str:
+    """'Gemini (gemini-2.5-flash)' / 'Claude (…)'. Los análisis anteriores a PROVEEDOR_IA no guardan proveedor: Claude."""
+    proveedor = meta.get("proveedor") or "anthropic"
+    modelo = meta.get("modelo") or (config.modelo_gemini() if proveedor == "gemini" else config.modelo_claude())
+    return f"{config.NOMBRES_PROVEEDOR.get(proveedor, proveedor)} ({modelo})"
+
+
 def _docx(cliente, lic, tipo: str, resumen: dict, simulado: bool, borrador: dict = None, semaforo: dict = None) -> bytes:
     from docx import Document
     from docx.shared import Pt, RGBColor
@@ -532,7 +539,7 @@ def _docx(cliente, lic, tipo: str, resumen: dict, simulado: bool, borrador: dict
         ["Sistema de contratación", resumen.get("sistema_contratacion", "—")],
         ["Plazo de ejecución", resumen.get("plazo_ejecucion", "—")], ["Lugar", resumen.get("lugar_prestacion", "—")],
         ["Publicación (Lima)", a_lima(lic["fecha_publicacion"])], ["Generado (Lima)", ahora_lima().strftime("%d/%m/%Y %H:%M")],
-        ["Motor", "Simulado" if simulado else f"Claude ({meta.get('modelo') or config.modelo_claude()})"],
+        ["Motor", "Simulado" if simulado else _motor(meta)],
     ])
 
     alertas = list(resumen.get("alertas_seguridad", [])) + list((borrador or {}).get("alertas_seguridad", []))
@@ -645,6 +652,8 @@ def ejecutar_servicio(con, cliente_id: int, licitacion_id: str, tipo: str, *, pd
         nombres_a_ocultar = privacidad_pii.separar_nombres(nombres_a_ocultar)
     pdf, avisos = None, []
     if not config.ia_simulada():
+        if tipo == "BORRADOR_WORD" and config.proveedor_ia() == "gemini":  # CVs y datos del cliente: no al nivel gratuito
+            raise ServicioError(f"{cerebro_ia.MENSAJE_BORRADOR_GEMINI} No se cobró ningún crédito.")
         try:
             cerebro_ia.verificar_disponible()
         except cerebro_ia.ErrorIA as e:

@@ -9,7 +9,9 @@ Sistema de monitoreo y análisis de licitaciones del SEACE (Perú, Ley N° 32069
   Transacciones explícitas con `database.transaccion()` (`BEGIN IMMEDIATE`); la conexión usa `isolation_level=None`.
 - **Libro mayor de créditos inmutable**, protegido por **triggers** en la propia base (ver regla 2).
 - **Streamlit** (`frontend/panel_admin.py`) escuchando solo en **127.0.0.1** (`.streamlit/config.toml`), con login propio.
-- **Claude** vía SDK oficial `anthropic` 2.x (API `2026-10-21`): salida JSON con esquema estricto.
+- **IA según `PROVEEDOR_IA`** (`mock` | `gemini` | `anthropic`): Claude vía SDK oficial `anthropic` 2.x (API `2026-10-21`) o
+  Gemini (`gemini-2.5-flash`) vía SDK oficial `google-genai`. Ambos con el mismo prompt, salida JSON con esquema estricto y
+  la misma validación local. `PROVEEDOR_IA` vacío = compatibilidad (`MOCK_IA` + `ANTHROPIC_API_KEY`).
 - Fechas: **UTC en la BD** (`CURRENT_TIMESTAMP`), **America/Lima en la interfaz** (`utilidades.a_lima`).
 - Datos públicos (licitaciones) en tablas globales; datos de clientes siempre filtrados por `cliente_id`.
 
@@ -41,7 +43,7 @@ robot-seace/
 
 | Módulo | Responsabilidad |
 |---|---|
-| `backend/config.py` | Lee `.env` / entorno. `BASE_DIR`, `DATA_DIR`, `secreto()`, `ia_simulada()`, `modelo_claude()`, `ruta_dentro_de()` (anti path traversal) |
+| `backend/config.py` | Lee `.env` / entorno. `BASE_DIR`, `DATA_DIR`, `secreto()`, `proveedor_ia()`, `ia_simulada()`, `modelo_ia()` / `modelo_claude()` / `modelo_gemini()`, `ruta_dentro_de()` (anti path traversal) |
 | `backend/database.py` | Esquema, migraciones (`PRAGMA user_version`), triggers, consultas. Todo SQL parametrizado |
 | `backend/creditos.py` | `recargar_creditos` / `consumir_creditos` / `reembolsar_creditos` / `verificar_cuadre` (atómicos) |
 | `workers/ocds.py` | Limpieza de texto (`¿` usado como comilla/guion en el origen) y parseo de releases OCDS |
@@ -54,7 +56,7 @@ robot-seace/
 | `frontend/panel_admin.py` | Solo interfaz (4 módulos). Sin lógica de negocio ni SQL de escritura |
 | `backend/lector_pdf.py` | Descarga blindada de bases (https, dominios permitidos, 45 s, 50 MB, SHA-256), `cargar_pdf_manual` (mismas verificaciones para PDFs subidos), extracción `[PÁGINA N]` y aduana `validar_texto_extraible` (rechaza escaneos sin texto antes de cobrar) |
 | `backend/privacidad_pii.py` | Anonimización local de CVs (Ley N° 29733), `nombres_a_ocultar` + `separar_nombres`, verificación fail-closed `verificar_sin_pii` |
-| `backend/cerebro_ia.py` | Prompts, esquemas JSON, validación local, `analizar_bases_pdf` (incluye `semaforo`, `alerta_regimen`, `candados_detectados`, `experiencia_requerida_soles`, `permite_consorcio`), `generar_borrador_propuesta` |
+| `backend/cerebro_ia.py` | Prompts, esquemas JSON, validación local común a los proveedores (`_parsear`), `_llamar_anthropic` / `_llamar_gemini`, `analizar_bases_pdf` (incluye `semaforo`, `alerta_regimen`, `candados_detectados`, `experiencia_requerida_soles`, `permite_consorcio`), `generar_borrador_propuesta` |
 | `backend/reglas_negocio.py` | Motor de reglas Ley N° 32069, puro (sin BD ni IA): perfil del cliente (`validar_perfil`), descarte pre-IA (`motivo_descarte`), semáforo por cliente (`evaluar_semaforo`) y cronograma (`evaluar_cronograma`: VENCIDA / URGENTE < 48 h) |
 
 ## Reglas de seguridad innegociables
@@ -68,7 +70,7 @@ robot-seace/
 3. **Todo PDF externo del SEACE es entrada no confiable** (prompt injection indirecto). Su texto va solo
    dentro de `<bases_licitacion>`, con las etiquetas delimitadoras neutralizadas (`neutralizar_etiquetas`),
    y la salida de la IA se valida contra el esquema y el rango real de páginas.
-4. **Todo CV pasa por `privacidad_pii.anonimizar` en local antes de salir hacia la API de Anthropic**,
+4. **Todo CV pasa por `privacidad_pii.anonimizar` en local antes de salir hacia la API de Anthropic** (nunca hacia Gemini, ver abajo),
    y `verificar_sin_pii` debe devolver `[]` (si no, no se envía nada). Los nombres de archivo de los CVs
    no se envían. El RUC de persona natural (10…) se enmascara. Los nombres que indica el operador
    (`nombres_a_ocultar`) se ocultan con todas sus combinaciones y se re-verifican (también en
@@ -86,8 +88,14 @@ Además:
 - Diagrama de capas, aduanas de seguridad y plan de evolución (PostgreSQL, workers de alertas): `ARQUITECTURA.md`.
 - Errores internos al log con código de referencia; al operador, mensajes limpios.
 - No enviar `temperature`, `top_p` ni `top_k` a Claude: la API `2026-10-21` los rechaza (400).
+- **Gemini (nivel gratuito) solo para bases públicas.** Sus términos permiten a Google usar y revisar lo enviado y piden
+  no enviar datos personales ni confidenciales: con `PROVEEDOR_IA=gemini` el borrador (CVs y datos del cliente) se rechaza
+  antes de cobrar (`servicios`) y otra vez en `cerebro_ia.generar_borrador_propuesta`. Un 429 (cuota gratuita) no se
+  reintenta; 5xx y red sí (3 intentos, 2 y 4 s). `GEMINI_API_KEY` solo por `config.secreto()`; los detalles de error
+  pasan por `_sin_clave` antes del log. Si Google se paga algún día, revisar esta regla antes de habilitar borradores.
+- Las pruebas vacían `PROVEEDOR_IA` y `GEMINI_API_KEY` antes de importar `config`: el `.env` real nunca debe colarse.
 
-## Flujo IA real (`MOCK_IA=false` y `ANTHROPIC_API_KEY` presente) — flujo híbrido de bases
+## Flujo IA real (`PROVEEDOR_IA=gemini|anthropic`, o `MOCK_IA=false` + `ANTHROPIC_API_KEY`) — flujo híbrido de bases
 
 **Limitación conocida (dic-2026):** `prod1.seace.gob.pe` responde **HTTP 403** a la descarga automatizada
 de bases. No eludir esa protección (no rotar User-Agents ni simular navegadores). Por eso la **subida manual**
@@ -147,7 +155,7 @@ Las pruebas usan bases y carpetas temporales: nunca crear clientes de prueba en 
   (usar `"NO ESPECIFICADO EN LAS BASES"` y página `0`).
 - Al cambiar el esquema de la BD, subir `ESQUEMA_VERSION` y añadir la migración en `database.MIGRACIONES` (se respalda
   sola y va en una transacción). `ESQUEMA` es el v1 y no se edita. Versión actual: **3** (v2: perfil Ley 32069 en `clientes`; v3: alertas, `alertas_enviadas`).
-- **Semáforo:** Claude evalúa solo las bases (análisis genérico, cacheado por SHA-256 y compartido entre clientes);
+- **Semáforo:** la IA (Claude o Gemini) evalúa solo las bases (análisis genérico, cacheado por SHA-256 y compartido entre clientes);
   `reglas_negocio.evaluar_semaforo` lo combina con el perfil de cada cliente y **solo puede empeorarlo**. Nunca guardar
   datos de un cliente en `analisis_bases_cache` ni enviar su perfil comercial a la API. `entidades_excluidas` puede
   revelar parentescos: no va a logs ni a la IA; el panel solo muestra cuántas hay.

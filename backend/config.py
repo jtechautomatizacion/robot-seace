@@ -69,9 +69,39 @@ def dominios_pdf_permitidos() -> tuple:
     return tuple(d.strip().lower().lstrip(".") for d in valor.split(",") if d.strip())
 
 
+PROVEEDORES_IA = ("mock", "gemini", "anthropic")
+NOMBRES_PROVEEDOR = {"mock": "Simulado", "gemini": "Gemini", "anthropic": "Claude"}
+
+
+def modelo_gemini() -> str:
+    return os.getenv("GEMINI_MODEL", "").strip() or "gemini-2.5-flash"
+
+
+def proveedor_ia() -> str:
+    """'mock', 'gemini' o 'anthropic'.
+    * PROVEEDOR_IA definido: manda él. Si falta la clave de ese proveedor NO se simula en silencio:
+      cerebro_ia.verificar_disponible() lo rechaza antes de cobrar.
+    * PROVEEDOR_IA vacío (compatibilidad): 'anthropic' si MOCK_IA=false y hay ANTHROPIC_API_KEY; si no, 'mock'."""
+    valor = os.getenv("PROVEEDOR_IA", "").strip().lower()
+    if not valor:
+        return "anthropic" if not _bool_env("MOCK_IA", True) and os.getenv("ANTHROPIC_API_KEY", "").strip() else "mock"
+    if valor not in PROVEEDORES_IA:
+        raise ConfiguracionError(f"PROVEEDOR_IA debe ser {', '.join(PROVEEDORES_IA)} (no '{valor[:20]}').")
+    return valor
+
+
+def modelo_ia() -> str:
+    """Modelo del proveedor activo ('' en modo simulado)."""
+    return {"gemini": modelo_gemini, "anthropic": modelo_claude}.get(proveedor_ia(), str)()
+
+
 def ia_simulada() -> bool:
-    """True si la IA debe simularse: MOCK_IA=true o no hay ANTHROPIC_API_KEY configurada."""
-    return _bool_env("MOCK_IA", True) or not os.getenv("ANTHROPIC_API_KEY", "").strip()
+    """True si la IA se simula (sin llamadas a ninguna API). Un PROVEEDOR_IA inválido también simula:
+    nunca se gasta API por un error de configuración (el panel lo muestra)."""
+    try:
+        return proveedor_ia() == "mock"
+    except ConfiguracionError:
+        return True
 
 
 def alertas_canales_configurados() -> dict:

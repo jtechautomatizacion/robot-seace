@@ -36,6 +36,7 @@ SANDBOX = Path(tempfile.mkdtemp(prefix="prueba_alertas_"))
 VARIABLES_ALERTAS = ("TELEGRAM_BOT_TOKEN", "ALERTAS_WEBHOOK_URL", "ALERTAS_WEBHOOK_SECRETO")
 # Antes de importar config: las variables vacías impiden que un .env real (con un token de verdad) se cuele.
 os.environ.update({"MOCK_IA": "true", "DB_PATH": str(SANDBOX / "prueba.db"), "DATA_DIR": str(SANDBOX),
+                   "PROVEEDOR_IA": "", "GEMINI_API_KEY": "",
                    "ALERTAS_HORARIO_SILENCIOSO": "", **{v: "" for v in VARIABLES_ALERTAS}})
 os.environ.pop("ANTHROPIC_API_KEY", None)
 

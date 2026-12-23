@@ -30,6 +30,7 @@ CLAVE = "clave-de-prueba-muy-segura-123"
 DB_REAL = PROYECTO / "data" / "seace.db"  # solo se LEE (copia por la API de backup) para tener licitaciones
 # DATA_DIR y las variables de alertas vacías también los heredan los workers que el panel lanza en subproceso.
 os.environ.update({"ADMIN_PANEL_PASSWORD": CLAVE, "MOCK_IA": "true", "DB_PATH": str(SANDBOX / "prueba.db"),
+                   "PROVEEDOR_IA": "", "GEMINI_API_KEY": "",
                    "DATA_DIR": str(SANDBOX), "ALERTAS_HORARIO_SILENCIOSO": "", "TELEGRAM_BOT_TOKEN": "",
                    "ALERTAS_WEBHOOK_URL": "", "ALERTAS_WEBHOOK_SECRETO": ""})
 os.environ.pop("ANTHROPIC_API_KEY", None)

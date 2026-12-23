@@ -504,7 +504,7 @@ def _seccion_viabilidad(doc, cliente, semaforo: dict) -> None:
 
 
 def _motor(meta: dict) -> str:
-    """'Gemini (gemini-2.5-flash)' / 'Claude (…)'. Los análisis anteriores a PROVEEDOR_IA no guardan proveedor: Claude."""
+    """'Gemini (gemini-3.5-flash-lite)' / 'Claude (…)'. Los análisis anteriores a PROVEEDOR_IA no guardan proveedor: Claude."""
     proveedor = meta.get("proveedor") or "anthropic"
     modelo = meta.get("modelo") or (config.modelo_gemini() if proveedor == "gemini" else config.modelo_claude())
     return f"{config.NOMBRES_PROVEEDOR.get(proveedor, proveedor)} ({modelo})"

@@ -10,7 +10,7 @@ Sistema de monitoreo y análisis de licitaciones del SEACE (Perú, Ley N° 32069
 - **Libro mayor de créditos inmutable**, protegido por **triggers** en la propia base (ver regla 2).
 - **Streamlit** (`frontend/panel_admin.py`) escuchando solo en **127.0.0.1** (`.streamlit/config.toml`), con login propio.
 - **IA según `PROVEEDOR_IA`** (`mock` | `gemini` | `anthropic`): Claude vía SDK oficial `anthropic` 2.x (API `2026-10-21`) o
-  Gemini (`gemini-2.5-flash`) vía SDK oficial `google-genai`. Ambos con el mismo prompt, salida JSON con esquema estricto y
+  Gemini (`gemini-3.5-flash-lite`) vía SDK oficial `google-genai`. Ambos con el mismo prompt, salida JSON con esquema estricto y
   la misma validación local. `PROVEEDOR_IA` vacío = compatibilidad (`MOCK_IA` + `ANTHROPIC_API_KEY`).
 - Fechas: **UTC en la BD** (`CURRENT_TIMESTAMP`), **America/Lima en la interfaz** (`utilidades.a_lima`).
 - Datos públicos (licitaciones) en tablas globales; datos de clientes siempre filtrados por `cliente_id`.

@@ -34,7 +34,7 @@ NO_ESPECIFICADO = "NO ESPECIFICADO EN LAS BASES"
 MAX_TOKENS_ANALISIS = 32_000
 MAX_TOKENS_BORRADOR = 48_000
 MAX_CARACTERES_CVS = 120_000
-MAX_TOKENS_GEMINI = 65_536      # salida máxima de gemini-2.5-flash (incluye el razonamiento interno)
+MAX_TOKENS_GEMINI = 65_536      # salida máxima de gemini-3.5-flash-lite (incluye el razonamiento interno)
 TIMEOUT_GEMINI_MS = 600_000
 REINTENTOS_GEMINI = 3           # solo ante errores 5xx o de red; un 429 (cuota gratuita) no se reintenta
 MENSAJE_BORRADOR_GEMINI = (
@@ -75,7 +75,14 @@ VIABILIDAD bajo la Ley N° 32069 (evalúa solo con las bases; no conoces al post
   AMARILLO = la experiencia del postor, el personal clave o el equipamiento exigidos son altos para una MYPE: lo razonable es postular en consorcio.
   ROJO = no viable: requisitos desproporcionados o que direccionan, plazos imposibles de cumplir o contradicciones graves en las bases.
   El fundamento debe ser breve y citar páginas.
-- "alerta_regimen" y "fundamento_alerta_regimen": true si las bases o los términos de referencia exigen algo que una persona natural que solo emite recibos por honorarios (RUC 10, rentas de cuarta categoría) no puede cumplir: suministro de bienes o materiales, ejecución de obra, contratación "a todo costo" o comprobante de pago tipo factura. false si es un servicio o consultoría que puede prestar una persona natural.
+- "alerta_regimen" y "fundamento_alerta_regimen": indica si el contrato es inviable para una persona natural que solo emite recibos por honorarios (RUC 10, rentas de cuarta categoría).
+  true ÚNICAMENTE si el objeto o los términos de referencia exigen al menos uno de estos supuestos:
+    1) entrega o venta de bienes físicos o de licencias;
+    2) ejecución de obras;
+    3) servicios que incluyan suministro de materiales o repuestos "a todo costo", o que exijan explícitamente factura o RUC 20.
+  false en cualquier otro caso, en particular: servicios profesionales, consultorías, supervisión (incluida la supervisión de obras), mantenimiento preventivo o correctivo y soporte técnico de solo mano de obra.
+  Que el postor deba contar con equipamiento, vehículos o personal propio, o que el sistema de contratación sea suma alzada, NO convierte un servicio en entrega de bienes ni en obra.
+  En "fundamento_alerta_regimen" indica cuál de los tres supuestos se cumple y su página, o por qué no se cumple ninguno.
 - "experiencia_requerida_soles": monto mínimo facturado exigido como experiencia del postor en la especialidad, en soles y como número entero. Si se expresa en veces el valor referencial y este figura en las bases, calcula el monto. Usa 0 si no se exige o no se especifica.
 - "permite_consorcio": SI o NO según lo que digan las bases sobre la participación en consorcio; NO_ESPECIFICADO si no lo indican.
 - "candados_detectados": requisitos que podrían restringir la competencia sin justificación (p. ej. marcas o certificaciones sin «o equivalente», experiencia desproporcionada o limitada a un tipo de entidad, personal o equipamiento excesivo para el objeto, visitas obligatorias) y plazos críticos (consultas y observaciones, presentación de ofertas, plazo de ejecución muy corto). Para cada uno indica el tipo, la página y un sustento breve que el postor podría presentar en la etapa de consultas y observaciones. Lista vacía si no hay.

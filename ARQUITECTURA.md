@@ -16,7 +16,7 @@ flowchart TB
         OCDS["API OCDS del OECE<br/>(licitaciones públicas)"]
         SEACE["prod1.seace.gob.pe<br/>(PDF de bases; suele dar 403)"]
         OPER_PDF["PDF subido por el operador<br/>(bases / CVs)"]
-        CLAUDE["API de Anthropic (Claude) o de Google (Gemini 2.5 Flash, solo bases públicas)<br/>(JSON con esquema estricto)"]
+        CLAUDE["API de Anthropic (Claude) o de Google (Gemini 3.5 Flash-Lite, solo bases públicas)<br/>(JSON con esquema estricto)"]
         MSG["Telegram Bot API / webhook (n8n)<br/>(salida de alertas)"]
     end
 
@@ -160,10 +160,15 @@ sequenceDiagram
 ### 4.1 Estado honesto (dic-2026)
 
 - ✅ Panel, libro mayor, recolector, análisis y borradores con IA (probados con un cliente Anthropic falso).
-- ✅ **Proveedor Gemini 2.5 Flash** (`PROVEEDOR_IA=gemini`, nivel gratuito) integrado para la primera prueba real
+- ✅ **Proveedor Gemini 3.5 Flash-Lite** (`PROVEEDOR_IA=gemini`, nivel gratuito) integrado para la primera prueba real
   sin gastar saldo de Anthropic. Solo analiza bases públicas: los borradores con CVs se bloquean (términos del nivel
   gratuito y Ley N° 29733). Probado con un cliente falso que usa los tipos reales de `google-genai`.
-- ⚠️ **Ninguna IA real se ha probado aún con una clave real.** Primera prueba: una sola licitación con Gemini,
+- ✅ **Primera llamada real (23-dic-2026)** con bases sintéticas de 3 páginas: Gemini aceptó el esquema estricto,
+  la respuesta pasó la validación local, detectó la inyección de prueba y los candados (3 498 tokens, 6,6 s).
+  `gemini-2.5-flash` ya no está disponible para cuentas nuevas (404): el modelo por defecto es `gemini-3.5-flash-lite`.
+  Ese modelo marcó `alerta_regimen` en una supervisión: se precisó el criterio del prompt (solo bienes/licencias,
+  obras o suministro «a todo costo» / factura).
+- ⚠️ **Falta probar con bases reales.** Siguiente prueba: una sola licitación con Gemini,
   revisando tokens (`tokens_entrada`, `tokens_salida`, `tokens_razonamiento` en `data/logs/panel.log`) y la calidad del
   análisis frente a las bases. Los análisis de Gemini quedan en la caché por SHA-256 y se reutilizan aunque luego se
   cambie a Claude (el Word indica el motor).

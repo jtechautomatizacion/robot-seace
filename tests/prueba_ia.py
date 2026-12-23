@@ -563,6 +563,17 @@ class TestCerebroIA(unittest.TestCase):
         self.assertEqual(cerebro_ia.ESQUEMA_ANALISIS["properties"]["semaforo"]["enum"], ["VERDE", "AMARILLO", "ROJO"])
         for texto in ("Ley N° 32069", "consorcio", "recibos por honorarios", "consultas y observaciones"):
             self.assertIn(texto, cerebro_ia.TAREA_ANALISIS)
+
+    def test_criterio_estricto_de_alerta_regimen(self):
+        """Evita falsos positivos (p. ej. una supervisión marcada como inviable para RUC 10 RHE con un modelo ligero)."""
+        tarea = cerebro_ia.TAREA_ANALISIS
+        criterio = tarea[tarea.index('- "alerta_regimen"'):tarea.index('- "experiencia_requerida_soles"')]
+        for texto in ("true ÚNICAMENTE", "1) entrega o venta de bienes físicos o de licencias", "2) ejecución de obras",
+                      '"a todo costo"', "factura o RUC 20", "servicios profesionales", "consultorías",
+                      "supervisión (incluida la supervisión de obras)", "mantenimiento preventivo o correctivo",
+                      "soporte técnico de solo mano de obra", "NO convierte un servicio"):
+            self.assertIn(texto, criterio)
+        self.assertNotIn("<bases_licitacion>", criterio, "el criterio va en la TAREA, fuera del bloque de datos")
         cliente = ClienteFalso(mensaje(json.dumps(analisis_valido(semaforo="AMARILLO"))))
         analisis = cerebro_ia.analizar_bases_pdf("[PÁGINA 1] texto", paginas_total=3, cliente=cliente)
         self.assertEqual((analisis["semaforo"], analisis["candados_detectados"][0]["tipo"]), ("AMARILLO", "REQUISITO_RESTRICTIVO"))
@@ -623,7 +634,7 @@ LIC_SERVICIO = {"entidad": "GOBIERNO REGIONAL JUNÍN", "entidad_id": "PE-CONSUCO
 
 
 class TestGemini(unittest.TestCase):
-    """Proveedor gratuito Gemini 2.5 Flash con un cliente falso: no sale ninguna petición a Google."""
+    """Proveedor gratuito Gemini 3.5 Flash-Lite con un cliente falso: no sale ninguna petición a Google."""
 
     def setUp(self):
         self.entorno = EntornoGemini().__enter__()
@@ -640,7 +651,7 @@ class TestGemini(unittest.TestCase):
         return cerebro_ia.analizar_bases_pdf_con_uso(texto, paginas_total=paginas_total, cliente=cliente), cliente
 
     def test_configuracion_del_proveedor(self):
-        self.assertEqual((config.proveedor_ia(), config.modelo_ia(), config.ia_simulada()), ("gemini", "gemini-2.5-flash", False))
+        self.assertEqual((config.proveedor_ia(), config.modelo_ia(), config.ia_simulada()), ("gemini", "gemini-3.5-flash-lite", False))
         os.environ["PROVEEDOR_IA"] = " Gemini "
         self.assertEqual(config.proveedor_ia(), "gemini")
         os.environ["PROVEEDOR_IA"] = "openai"
@@ -664,7 +675,7 @@ class TestGemini(unittest.TestCase):
         self.assertEqual((datos["nomenclatura"], tokens), ("LP-ABR-1-2026", 2000))
         kw = cliente.llamadas[0]
         ajustes = kw["config"]
-        self.assertEqual(kw["model"], "gemini-2.5-flash")
+        self.assertEqual(kw["model"], "gemini-3.5-flash-lite")
         self.assertEqual(ajustes.response_mime_type, "application/json")
         self.assertIs(ajustes.response_json_schema, cerebro_ia.ESQUEMA_ANALISIS, "mismo esquema estricto que con Claude")
         self.assertEqual(ajustes.system_instruction, cerebro_ia.SYSTEM_PROMPT, "mismo system prompt que con Claude")
@@ -678,7 +689,7 @@ class TestGemini(unittest.TestCase):
         os.environ["PROVEEDOR_IA"] = "anthropic"
         cerebro_ia.analizar_bases_pdf(texto, paginas_total=3, cliente=claude)
         self.assertEqual(contenido, claude.llamadas[0]["messages"][0]["content"], "ambos proveedores reciben el mismo texto")
-        self.assertIn("proveedor=gemini modelo=gemini-2.5-flash fin=STOP tokens_entrada=1200 tokens_salida=300 "
+        self.assertIn("proveedor=gemini modelo=gemini-3.5-flash-lite fin=STOP tokens_entrada=1200 tokens_salida=300 "
                       "tokens_razonamiento=500 tokens=2000", leer_log())
 
     def test_valida_esquema_y_respuestas_incompletas(self):
@@ -1247,10 +1258,10 @@ class TestIntegracionServicios(unittest.TestCase):
         self.assertEqual((len(gemini.llamadas), len(self.cliente.llamadas)), (1, 0), "solo Gemini: Claude no se usa")
         self.assertEqual(self.saldo(), s0 - 1)
         meta = json.loads(self.cache("ocds-test-2")["resumen_json"])["_metadatos"]
-        self.assertEqual((meta["proveedor"], meta["modelo"], meta["simulado"]), ("gemini", "gemini-2.5-flash", False))
+        self.assertEqual((meta["proveedor"], meta["modelo"], meta["simulado"]), ("gemini", "gemini-3.5-flash-lite", False))
         self.assertEqual(self.cache("ocds-test-2")["tokens_usados"], 2000)
         celdas = [c.text for t in self.abrir_docx(r.contenido).tables for fila in t.rows for c in fila.cells]
-        self.assertIn("Gemini (gemini-2.5-flash)", celdas)
+        self.assertIn("Gemini (gemini-3.5-flash-lite)", celdas)
         self.assertNotIn(CLAVE_GEMINI, leer_log())
 
     def test_9b_gemini_no_genera_borradores_ni_cobra(self):

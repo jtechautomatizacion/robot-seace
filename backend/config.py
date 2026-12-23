@@ -74,7 +74,7 @@ NOMBRES_PROVEEDOR = {"mock": "Simulado", "gemini": "Gemini", "anthropic": "Claud
 
 
 def modelo_gemini() -> str:
-    return os.getenv("GEMINI_MODEL", "").strip() or "gemini-2.5-flash"
+    return os.getenv("GEMINI_MODEL", "").strip() or "gemini-3.5-flash-lite"
 
 
 def proveedor_ia() -> str:

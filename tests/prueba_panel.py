@@ -28,7 +28,10 @@ CLAVE = "clave-de-prueba-muy-segura-123"
 
 # El entorno debe fijarse ANTES de importar config (lee las variables al importarse).
 DB_REAL = PROYECTO / "data" / "seace.db"  # solo se LEE (copia por la API de backup) para tener licitaciones
-os.environ.update({"ADMIN_PANEL_PASSWORD": CLAVE, "MOCK_IA": "true", "DB_PATH": str(SANDBOX / "prueba.db")})
+# DATA_DIR y las variables de alertas vacías también los heredan los workers que el panel lanza en subproceso.
+os.environ.update({"ADMIN_PANEL_PASSWORD": CLAVE, "MOCK_IA": "true", "DB_PATH": str(SANDBOX / "prueba.db"),
+                   "DATA_DIR": str(SANDBOX), "ALERTAS_HORARIO_SILENCIOSO": "", "TELEGRAM_BOT_TOKEN": "",
+                   "ALERTAS_WEBHOOK_URL": "", "ALERTAS_WEBHOOK_SECRETO": ""})
 os.environ.pop("ANTHROPIC_API_KEY", None)
 
 from backend import config  # noqa: E402
@@ -206,9 +209,9 @@ def main():
     verificar((fila["regimen_tributario"], fila["capitulos_rnp"], fila["experiencia_acumulada_soles"])
               == ("RUC20_FACTURA", '["SERVICIOS", "EJECUCION_OBRAS"]', 250_000),
               "el formulario guarda el perfil Ley 32069 (régimen, capítulos RNP, experiencia)")
-    verificar(version == database.ESQUEMA_VERSION == 2, f"la copia de la base quedó en el esquema v{version}")
-    if VERSION_ORIGEN == 1:
-        verificar(len(list(SANDBOX.glob("prueba.db.bak-*"))) == 1, "migración v1 -> v2 con respaldo previo")
+    verificar(version == database.ESQUEMA_VERSION == 3, f"la copia de la base quedó en el esquema v{version}")
+    if 1 <= VERSION_ORIGEN < 3:
+        verificar(len(list(SANDBOX.glob("prueba.db.bak-*"))) == 1, f"migración v{VERSION_ORIGEN} -> v3 con respaldo previo")
 
     widget(at.number_input, "Créditos a recargar").set_value(10)
     widget(at.button, "Recargar").click()
@@ -220,6 +223,42 @@ def main():
     at.run()
     sin_excepciones(at, "recarga")
     verificar(saldo(cid)[0] == 10, "recarga de 10 aplicada")
+
+    print("\n3b) Alertas automáticas (consentimiento + simulacro)")
+    chat = "8642097531"
+    at.selectbox(key="alertas_cliente").set_value(cid)
+    at.run()
+    at.text_input(key=f"alertas_chat_{cid}").input(chat)
+    widget(at.button, "Guardar alertas").click()
+    at.run()
+    verificar(any("consentimiento expreso" in t for t in textos(at, "error")), "sin consentimiento no se guarda el chat")
+    at.checkbox(key=f"alertas_ok_{cid}").check()
+    widget(at.button, "Guardar alertas").click()
+    at.run()
+    sin_excepciones(at, "alertas")
+    verificar(any("activadas" in t for t in textos(at, "success")), "alertas activadas con consentimiento")
+    con = database.abrir()
+    fila = database.obtener_cliente(con, cid)
+    con.close()
+    verificar(fila["telegram_chat_id"] == chat and fila["alertas_consentimiento_en"], "chat y fecha de consentimiento guardados")
+
+    ir_a(at, "📊 Dashboard y Recolector")
+    verificar(at.checkbox(key="alertas_simulacro").value, "el simulacro viene marcado por defecto")
+    widget(at.button, "📣 Disparar alertas pendientes").click()
+    at.run()
+    sin_excepciones(at, "alertador")
+    salida = "\n".join(c.value for c in at.code)
+    verificar("SIMULACRO" in salida and "Clientes con alertas activas" in salida,
+              "el botón lanza el alertador en modo --dry-run (proceso aparte)")
+    con = database.abrir()
+    registradas = con.execute("SELECT COUNT(*) FROM alertas_enviadas").fetchone()[0]
+    con.close()
+    verificar(registradas == 0, "el simulacro no registra alertas")
+    ruta_log = config.CARPETA_LOGS / "panel.log"
+    log = ruta_log.read_text(encoding="utf-8") if ruta_log.exists() else ""
+    verificar(chat not in log and chat not in salida, "el chat_id no aparece en el log ni en la salida")
+    verificar("Alertador lanzado desde el panel (simulacro=True" in log, "el disparo queda registrado en logs/panel.log")
+    ir_a(at, "👥 Clientes y Recargas")
 
     print("\n4) Entrega de valor")
     ir_a(at, "🚀 Entrega de Valor")

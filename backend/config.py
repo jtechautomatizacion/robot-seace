@@ -74,6 +74,26 @@ def ia_simulada() -> bool:
     return _bool_env("MOCK_IA", True) or not os.getenv("ANTHROPIC_API_KEY", "").strip()
 
 
+def alertas_canales_configurados() -> dict:
+    """Qué canales de alertas tienen su secreto en el entorno (sin leer ni devolver el secreto)."""
+    return {"TELEGRAM": bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip()),
+            "WEBHOOK": bool(os.getenv("ALERTAS_WEBHOOK_URL", "").strip())}
+
+
+def alertas_horario_silencioso():
+    """(hora_inicio, hora_fin) en hora de Lima en que el alertador no envía, o None si está desactivado.
+    ALERTAS_HORARIO_SILENCIOSO=21-7 (por defecto) cruza la medianoche; vacío, 'no' u 'off' lo desactiva."""
+    valor = os.getenv("ALERTAS_HORARIO_SILENCIOSO")
+    valor = "21-7" if valor is None else valor.strip().lower()
+    if valor in ("", "no", "off", "0", "false"):
+        return None
+    partes = valor.split("-")
+    if len(partes) != 2 or not all(p.strip().isdigit() and 0 <= int(p) <= 23 for p in partes) \
+            or int(partes[0]) == int(partes[1]):
+        raise ConfiguracionError("ALERTAS_HORARIO_SILENCIOSO debe tener la forma H-H (p. ej. 21-7) o estar vacía.")
+    return int(partes[0]), int(partes[1])
+
+
 def ruta_dentro_de(base: Path, ruta) -> Path:
     """Resuelve `ruta` y exige que quede ESTRICTAMENTE dentro de `base` (anti path traversal:
     rechaza '..', rutas absolutas ajenas y enlaces simbólicos que apunten fuera)."""

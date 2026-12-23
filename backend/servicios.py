@@ -130,8 +130,9 @@ def texto_mensaje(con, cliente, cruces: list) -> str:
     return "\n".join(lineas)
 
 
-# =========================================================================== recolector
+# =========================================================================== workers (recolector y alertador)
 _recolector_lock = threading.Lock()
+_alertador_lock = threading.Lock()
 _LINEAS_VISIBLES = re.compile(r"^(Página|Nuevas|Total|Migrando|Migración|\s+página)")
 
 
@@ -139,18 +140,21 @@ def recolector_en_ejecucion() -> bool:
     return _recolector_lock.locked()
 
 
-def ejecutar_recolector(paginas: int = 5, timeout: int = 900):
-    """Ejecuta workers/recolector.py (python -m workers.recolector) en un proceso aparte y va devolviendo
-    (yield) las líneas de progreso.
-    Solo se muestran líneas conocidas; el detalle técnico va a logs/panel.log.
-    Al final devuelve (return) True/False según el resultado."""
-    if not _recolector_lock.acquire(blocking=False):
-        raise ServicioError("El recolector ya se está ejecutando.")
+def alertador_en_ejecucion() -> bool:
+    return _alertador_lock.locked()
+
+
+def _ejecutar_worker(candado, modulo: str, argumentos: list, timeout: int, ocupado: str, *,
+                     visibles=None, registrar_salida: bool = True):
+    """Ejecuta `python -m <modulo>` en un proceso aparte (nunca dentro de Streamlit) y va devolviendo (yield)
+    sus líneas: todas, o solo las que casan con `visibles`. Devuelve (return) el código de salida."""
+    if not candado.acquire(blocking=False):
+        raise ServicioError(ocupado)
     proc = None
     try:
         env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
         proc = subprocess.Popen(
-            [sys.executable, "-u", "-m", "workers.recolector", "--paginas", str(int(paginas))],
+            [sys.executable, "-u", "-m", modulo, *argumentos],
             cwd=config.BASE_DIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -159,22 +163,44 @@ def ejecutar_recolector(paginas: int = 5, timeout: int = 900):
         for linea in proc.stdout:
             linea = linea.rstrip()
             salida.append(linea)
-            if _LINEAS_VISIBLES.match(linea):
-                yield linea.strip()
+            if visibles is None or visibles.match(linea):
+                yield linea if visibles is None else linea.strip()
             if time.time() - inicio > timeout:
                 proc.kill()
-                yield "Se canceló: el recolector superó el tiempo máximo."
+                yield "Se canceló: el proceso superó el tiempo máximo."
                 break
         codigo = proc.wait()
-        logger().info("Recolector terminó con código %s:\n%s", codigo, "\n".join(salida[-50:]))
-        return codigo == 0
+        if registrar_salida:
+            logger().info("%s terminó con código %s:\n%s", modulo, codigo, "\n".join(salida[-50:]))
+        else:
+            logger().info("%s terminó con código %s", modulo, codigo)
+        return codigo
     finally:
         # Si el operador abandona la página, el generador se cierra: no dejar el proceso huérfano.
-        # Es seguro cortarlo: el recolector guarda cada página en su propia transacción.
+        # Es seguro cortarlo: el recolector guarda cada página en su propia transacción y el alertador
+        # reserva cada alerta antes de enviarla (nunca la duplica).
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait()
-        _recolector_lock.release()
+        candado.release()
+
+
+def ejecutar_recolector(paginas: int = 5, timeout: int = 900):
+    """Ejecuta workers/recolector.py (python -m workers.recolector) y va devolviendo (yield) las líneas de progreso.
+    Solo se muestran líneas conocidas; el detalle técnico va a logs/panel.log.
+    Al final devuelve (return) True/False según el resultado."""
+    codigo = yield from _ejecutar_worker(_recolector_lock, "workers.recolector", ["--paginas", str(int(paginas))],
+                                         timeout, "El recolector ya se está ejecutando.", visibles=_LINEAS_VISIBLES)
+    return codigo == 0
+
+
+def ejecutar_alertador(dry_run: bool = True, ignorar_horario: bool = False, timeout: int = 600):
+    """Ejecuta workers/alertador.py bajo demanda y devuelve (yield) su salida, que no contiene secretos ni chat_id.
+    Esa salida (con los mensajes del simulacro) no se copia al log: el worker ya registra cada intento.
+    Al final devuelve (return) el código de salida: 0 sin fallos, 1 algún envío falló, 2 configuración."""
+    argumentos = (["--dry-run"] if dry_run else []) + (["--ignorar-horario"] if ignorar_horario else [])
+    return (yield from _ejecutar_worker(_alertador_lock, "workers.alertador", argumentos, timeout,
+                                        "El alertador ya se está ejecutando.", registrar_salida=False))
 
 
 # =========================================================================== servicios con crédito

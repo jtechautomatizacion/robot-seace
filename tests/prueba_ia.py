@@ -667,7 +667,7 @@ class TestMigracionV2(unittest.TestCase):
 
         con = database.abrir(ruta)
         try:
-            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], database.ESQUEMA_VERSION)
             filas = {f["ruc"]: f for f in database.listar_clientes(con)}
             self.assertEqual(filas["10456789123"]["regimen_tributario"], "RUC10_RHE", "RUC 10 existente: RHE (conservador)")
             self.assertEqual(filas["20123456780"]["regimen_tributario"], "RUC20_FACTURA")
@@ -690,7 +690,7 @@ class TestMigracionV2(unittest.TestCase):
                     con.execute(sql)
         finally:
             con.close()
-        database.abrir(ruta).close()  # idempotente: ya está en v2, no migra ni respalda otra vez
+        database.abrir(ruta).close()  # idempotente: ya está en la última versión, no migra ni respalda otra vez
         self.assertEqual(len(list(SANDBOX.glob("migracion_v1.db.bak-*"))), 1)
 
     def test_base_nueva_nace_en_v2(self):

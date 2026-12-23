@@ -3,7 +3,8 @@
 Tablas globales (datos públicos, compartidos):
     licitaciones, licitacion_items, licitacion_documentos, analisis_bases_cache
 Tablas privadas (siempre filtradas por cliente_id):
-    clientes, movimientos_creditos (libro mayor inmutable), entregables_cliente
+    clientes, movimientos_creditos (libro mayor inmutable), entregables_cliente,
+    alertas_enviadas (auditoría de alertas, v3: una sola alerta por cliente + licitación + canal)
 
 Invariantes de integridad financiera, garantizadas por la propia base (no solo por Python):
     * movimientos_creditos no admite UPDATE ni DELETE.
@@ -11,8 +12,12 @@ Invariantes de integridad financiera, garantizadas por la propia base (no solo p
     * clientes.creditos_disponibles solo puede tomar el valor del último saldo_resultante del libro
       mayor: ningún UPDATE manual puede crear o borrar créditos sin un movimiento que lo respalde.
     * Un cliente nace con 0 créditos; los créditos entran solo por RECARGA.
+
+Versiones del esquema (PRAGMA user_version): v1 = ESQUEMA; v2 = perfil Ley 32069 en clientes;
+v3 = alertas automáticas (consentimiento y chat de Telegram en clientes + tabla alertas_enviadas).
 """
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -22,7 +27,7 @@ from backend import config
 from backend import reglas_negocio
 from workers import ocds
 
-ESQUEMA_VERSION = 2
+ESQUEMA_VERSION = 3
 
 ESQUEMA = [
     # ------------------------------------------------------------------ GLOBALES
@@ -159,7 +164,40 @@ MIGRACIONES = {
         # el operador confirme en su perfil que emite factura. Un RUC 20 nunca emite RHE.
         "UPDATE clientes SET regimen_tributario = 'RUC10_RHE' WHERE ruc LIKE '10%'",
     ],
+    # v3: alertas automáticas (workers/alertador.py). El chat de Telegram es un dato personal (Ley N° 29733):
+    # solo puede existir con un consentimiento registrado; la baja borra ambos.
+    3: [
+        "ALTER TABLE clientes ADD COLUMN alertas_consentimiento_en TIMESTAMP",
+        """ALTER TABLE clientes ADD COLUMN telegram_chat_id TEXT
+           CHECK (telegram_chat_id IS NULL OR (alertas_consentimiento_en IS NOT NULL
+                  AND length(telegram_chat_id) BETWEEN 1 AND 20 AND ltrim(telegram_chat_id, '-') <> ''
+                  AND ltrim(telegram_chat_id, '-') NOT GLOB '*[^0-9]*'))""",
+        """CREATE TABLE IF NOT EXISTS alertas_enviadas (
+            id           INTEGER PRIMARY KEY AUTOINCREMENT,
+            cliente_id   INTEGER NOT NULL REFERENCES clientes(id),
+            ocid         TEXT NOT NULL REFERENCES licitaciones(id),
+            canal        TEXT NOT NULL CHECK (canal IN ('TELEGRAM', 'WEBHOOK')),
+            -- ENVIANDO: reservada antes de enviar (si el proceso muere aquí no se reintenta: nunca duplicar)
+            -- ERROR: falló y se reintenta en la próxima ejecución; FALLIDA: agotó los intentos
+            estado       TEXT NOT NULL CHECK (estado IN ('ENVIANDO', 'ENVIADA', 'ERROR', 'FALLIDA')),
+            intentos     INTEGER NOT NULL DEFAULT 0 CHECK (intentos >= 0),
+            fecha_envio  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,  -- último intento (UTC)
+            UNIQUE (cliente_id, ocid, canal)
+        )""",
+        "CREATE INDEX IF NOT EXISTS ix_alertas_cliente ON alertas_enviadas(cliente_id, canal, estado)",
+        """CREATE TRIGGER IF NOT EXISTS alertas_no_delete
+           BEFORE DELETE ON alertas_enviadas
+           BEGIN SELECT RAISE(ABORT, 'alertas_enviadas es un registro de auditoría: no se borra'); END""",
+        """CREATE TRIGGER IF NOT EXISTS alertas_enviada_inmutable
+           BEFORE UPDATE ON alertas_enviadas
+           WHEN OLD.estado = 'ENVIADA' OR NEW.cliente_id IS NOT OLD.cliente_id
+                OR NEW.ocid IS NOT OLD.ocid OR NEW.canal IS NOT OLD.canal
+           BEGIN SELECT RAISE(ABORT, 'una alerta enviada no se modifica'); END""",
+    ],
 }
+
+CANALES_ALERTA = ("TELEGRAM", "WEBHOOK")
+MAX_INTENTOS_ALERTA = 5  # luego la alerta queda FALLIDA (visible en el panel) y no se reintenta
 
 
 # =========================================================================== conexión
@@ -413,6 +451,85 @@ def registrar_entregable(con, cliente_id: int, licitacion_id: str, tipo_entregab
             (cliente_id, licitacion_id, tipo_entregable, ruta.relative_to(config.DATA_DIR.resolve()).as_posix()),
         )
     return cur.lastrowid
+
+
+def actualizar_alertas_cliente(con, cliente_id: int, *, telegram_chat_id, consentimiento: bool) -> None:
+    """Alta o baja de las alertas automáticas (Ley N° 29733).
+    * Con consentimiento: guarda el chat (opcional) y la fecha del PRIMER consentimiento.
+    * Sin consentimiento (baja): borra el chat y la fecha de inmediato.
+    Nunca registrar el chat_id en logs."""
+    if obtener_cliente(con, cliente_id) is None:
+        raise ValueError(f"No existe el cliente {cliente_id}")
+    chat = str(telegram_chat_id or "").strip() or None
+    if chat is not None and not re.fullmatch(r"-?\d{1,19}", chat):
+        raise ValueError("El chat_id de Telegram debe ser numérico (p. ej. 123456789 o -1001234567890).")
+    if chat is not None and not consentimiento:
+        raise ValueError("Para guardar el chat de Telegram se necesita el consentimiento expreso del cliente (Ley N° 29733).")
+    with transaccion(con):
+        if consentimiento:
+            con.execute("""UPDATE clientes SET telegram_chat_id = ?,
+                             alertas_consentimiento_en = COALESCE(alertas_consentimiento_en, CURRENT_TIMESTAMP)
+                           WHERE id = ?""", (chat, cliente_id))
+        else:
+            con.execute("UPDATE clientes SET telegram_chat_id = NULL, alertas_consentimiento_en = NULL WHERE id = ?",
+                        (cliente_id,))
+
+
+def clientes_con_alertas(con, cliente_id: int = None) -> list:
+    """Clientes activos que consintieron recibir alertas (opcionalmente, solo uno)."""
+    sql = "SELECT * FROM clientes WHERE activo = 1 AND alertas_consentimiento_en IS NOT NULL"
+    if cliente_id is None:
+        return con.execute(sql + " ORDER BY id").fetchall()
+    return con.execute(sql + " AND id = ?", (cliente_id,)).fetchall()
+
+
+def ocids_con_alerta(con, cliente_id: int, canal: str) -> set:
+    """Licitaciones que ya NO se deben alertar a ese cliente por ese canal (todo salvo ERROR, que se reintenta)."""
+    return {r[0] for r in con.execute(
+        "SELECT ocid FROM alertas_enviadas WHERE cliente_id = ? AND canal = ? AND estado <> 'ERROR'",
+        (cliente_id, canal))}
+
+
+def reservar_alertas(con, cliente_id: int, canal: str, ocids: list) -> list:
+    """Reserva (estado ENVIANDO) las alertas antes de enviarlas y devuelve las que se pudieron reservar.
+    UNIQUE(cliente_id, ocid, canal) + BEGIN IMMEDIATE: si dos procesos compiten, solo uno la obtiene.
+    Solo se re-reserva una alerta en ERROR; ENVIANDO, ENVIADA y FALLIDA nunca se vuelven a enviar."""
+    if canal not in CANALES_ALERTA:
+        raise ValueError(f"Canal desconocido: {canal}")
+    reservados = []
+    with transaccion(con):
+        for ocid in ocids:
+            cur = con.execute(
+                """INSERT INTO alertas_enviadas (cliente_id, ocid, canal, estado) VALUES (?, ?, ?, 'ENVIANDO')
+                   ON CONFLICT(cliente_id, ocid, canal) DO UPDATE SET estado = 'ENVIANDO', fecha_envio = CURRENT_TIMESTAMP
+                   WHERE alertas_enviadas.estado = 'ERROR'""",
+                (cliente_id, ocid, canal))
+            if cur.rowcount == 1:
+                reservados.append(ocid)
+    return reservados
+
+
+def cerrar_alertas(con, cliente_id: int, canal: str, ocids: list, exito: bool) -> None:
+    """Cierra un intento: ENVIADA, o ERROR (se reintenta) / FALLIDA al llegar a MAX_INTENTOS_ALERTA."""
+    with transaccion(con):
+        for ocid in ocids:
+            con.execute(
+                """UPDATE alertas_enviadas SET intentos = intentos + 1, fecha_envio = CURRENT_TIMESTAMP,
+                     estado = CASE WHEN ? THEN 'ENVIADA' WHEN intentos + 1 >= ? THEN 'FALLIDA' ELSE 'ERROR' END
+                   WHERE cliente_id = ? AND canal = ? AND ocid = ? AND estado = 'ENVIANDO'""",
+                (1 if exito else 0, MAX_INTENTOS_ALERTA, cliente_id, canal, ocid))
+
+
+def alertas_recientes(con, limite: int = 100) -> list:
+    """Últimas alertas (auditoría) con el nombre del cliente y la nomenclatura; sin datos de contacto."""
+    return con.execute(
+        """SELECT a.*, c.nombre_empresa, l.titulo FROM alertas_enviadas a
+           JOIN clientes c ON c.id = a.cliente_id JOIN licitaciones l ON l.id = a.ocid
+           ORDER BY a.fecha_envio DESC, a.id DESC LIMIT ?""", (int(limite),)).fetchall()
+
+
+def resumen_alertas(con) -> dict:
+    return {r[0]: r[1] for r in con.execute("SELECT estado, COUNT(*) FROM alertas_enviadas GROUP BY estado")}
 
 
 def listar_clientes(con, solo_activos: bool = False) -> list:

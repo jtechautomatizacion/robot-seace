@@ -4,7 +4,7 @@ Documento vivo: describe cómo está construido el sistema **hoy** y hacia dónd
 Las reglas obligatorias de código y seguridad están en [`CLAUDE.md`](CLAUDE.md); si este documento y
 `CLAUDE.md` discrepan, manda `CLAUDE.md` y hay que corregir este archivo.
 
-*Última revisión: 23-dic-2026 (motor de reglas Ley 32069), esquema de BD versión 2 (`PRAGMA user_version`).*
+*Última revisión: 23-dic-2026 (worker de alertas), esquema de BD versión 3 (`PRAGMA user_version`).*
 
 ---
 
@@ -17,6 +17,7 @@ flowchart TB
         SEACE["prod1.seace.gob.pe<br/>(PDF de bases; suele dar 403)"]
         OPER_PDF["PDF subido por el operador<br/>(bases / CVs)"]
         CLAUDE["API de Anthropic<br/>(Claude, JSON con esquema estricto)"]
+        MSG["Telegram Bot API / webhook (n8n)<br/>(salida de alertas)"]
     end
 
     subgraph P["1 · Presentación"]
@@ -35,7 +36,7 @@ flowchart TB
 
     subgraph W["3 · Workers"]
         RECO["workers/recolector.py + ocds.py<br/>(subproceso, 1 a la vez)"]
-        ALERT["Worker de alertas<br/>(PLANIFICADO, no existe)"]
+        ALERT["workers/alertador.py<br/>(subproceso o tarea programada, --dry-run)"]
     end
 
     subgraph D["4 · Persistencia"]
@@ -61,14 +62,16 @@ flowchart TB
     SERV --> DB
     ARCH --> FS
     SERV --> LOG
-    ALERT -. "futuro" .-> DB
+    SERV -- "lanza (botón)" --> ALERT
+    ALERT -- "cruces + alertas_enviadas" --> DB
+    ALERT -- "solo texto_mensaje" --> MSG
 ```
 
 | Capa | Módulos | Responsabilidad | Lo que **no** hace |
 |---|---|---|---|
 | **1. Presentación** — `frontend/` | `frontend/panel_admin.py` (usa `backend/auth.py` como guardia de acceso) | Interfaz del operador (4 módulos), login con `hmac.compare_digest`, bloqueo de 5 intentos / 60 s, cierre por 30 min de inactividad | No tiene lógica de negocio ni SQL de escritura |
 | **2. Servicios / Seguridad** — `backend/` | `servicios`, `reglas_negocio`, `lector_pdf`, `privacidad_pii`, `cerebro_ia`, `creditos`, `archivos`, `auth`, `config`, `utilidades` | Reglas de negocio y todas las aduanas de seguridad; orquesta cada servicio con crédito | No guarda credenciales SEACE ni firmas; no se salta los triggers |
-| **3. Workers** — `workers/` | `recolector.py` + `ocds.py` (parseo OCDS) hoy; worker de alertas (planificado) | Trabajo fuera de la petición del operador: recolectar licitaciones; en el futuro, avisar a clientes | El recolector no toca datos de clientes; solo tablas públicas |
+| **3. Workers** — `workers/` | `recolector.py` + `ocds.py` (parseo OCDS); `alertador.py` (Telegram / webhook) | Trabajo fuera de la petición del operador: recolectar licitaciones y avisar a los clientes de las nuevas | El recolector no toca datos de clientes; el alertador solo lee clientes con consentimiento y escribe `alertas_enviadas` (nunca el libro mayor) |
 | **4. Persistencia** — `data/` | `backend/database.py` (esquema, triggers, consultas) + `data/seace.db`, carpetas privadas y `data/logs/` | SQLite en WAL (`foreign_keys=ON`, `synchronous=FULL`), migraciones con respaldo, libro mayor inmutable por triggers | Nada de datos de clientes en tablas globales; todo filtrado por `cliente_id` |
 
 **Datos públicos y privados.** Licitaciones, ítems, documentos y la caché de análisis son públicos y van
@@ -138,6 +141,7 @@ sequenceDiagram
 | 4 | **PII, Ley N° 29733** (Rule 4) | `privacidad_pii.py` | DNI, correos, teléfonos, RUC 10…, direcciones y nombres indicados por el operador (con sus variantes) saliendo hacia Anthropic | **Fail-closed:** si `verificar_sin_pii` no devuelve `[]`, no se envía nada. Los nombres de archivo de los CVs no salen y los nombres ocultos no van al log | `tests/prueba_ia.py` → `TestAnonimizacionPII`, `test_4`, `test_8d` |
 | 5 | **Descarga blindada (anti-SSRF / DoS)** | `lector_pdf.descargar_pdf` | URLs no https, dominios no permitidos, credenciales embebidas, redirecciones a otros dominios, > 50 MB, > 45 s, no-PDF | `ErrorDescarga` / `ErrorPDF` antes del cobro | `tests/prueba_ia.py` → `TestDescargaPDF` |
 | 6 | **Separación MOCK / real** (Rule 5) | `servicios._obtener_analisis`, `database.obtener_analisis_por_hash` | Que un análisis simulado pase por real o lo pise | El modo simulado no escribe sobre análisis reales; el real ignora los `MOCK:` | `tests/prueba_ia.py` → `test_1`–`test_3` |
+| 6b | **Alertas automáticas** | `workers/alertador.py`, `database.reservar_alertas` | Avisos duplicados, alertas a quien no consintió, entidades impedidas en el mensaje, filtración del token, del chat o de la URL del webhook | `UNIQUE(cliente_id, ocid, canal)` + reserva antes de enviar; solo con consentimiento; texto solo de `texto_mensaje` sobre cruces filtrados; `_sin_secretos`; webhook solo https (http para localhost) y sin redirecciones | `tests/prueba_alertas.py`; `tests/prueba_panel.py` 3b |
 | 7 | **Archivos privados** | `archivos.py`, `config.ruta_dentro_de` | Path traversal, nombres maliciosos, sobrescritura, archivos que no son PDF | Excepción; nunca se escribe fuera de `data/<carpeta>/cliente_<id>/` | `tests/prueba_panel.py` |
 | 8 | **Acceso al panel** | `auth.py`, `.streamlit/config.toml` | Acceso desde la red, fuerza bruta, sesiones abandonadas | Solo 127.0.0.1; bloqueo; cierre por inactividad | `tests/prueba_panel.py` (bloqueo por sesión y global); 127.0.0.1 e inactividad se revisan por configuración |
 | 9 | **Secretos y repositorio** | `config.secreto()`, `.gitignore` | Claves en el código; `.env`, `*.db*`, `*.bak*`, logs, CVs, borradores o videos en el repo público | Ningún secreto en el código fuente; `git status` revisado antes de cada commit | Revisión en el commit `c33ce5e` |
@@ -157,8 +161,10 @@ sequenceDiagram
 - ✅ Panel, libro mayor, recolector, análisis y borradores con IA (probados con un cliente Anthropic falso).
 - ⚠️ **La API real de Claude aún no se ha probado con una clave real.** Primera prueba: una sola licitación,
   con su costo y sus tokens registrados.
-- ❌ **Las alertas automáticas (WhatsApp/Telegram) no existen.** Hoy `servicios.texto_mensaje` solo produce un
-  texto que el operador copia y pega.
+- ✅ **Alertas automáticas (Fase 1, §4.3) implementadas** en `workers/alertador.py`: Telegram y webhook genérico
+  (WhatsApp vía n8n), probadas con una capa HTTP falsa.
+- ⚠️ **Aún no se han enviado alertas reales.** Primera prueba: `--dry-run`, luego un solo cliente de confianza
+  (`--cliente <id>`) y revisar `alertas_enviadas` en el panel. Falta programar la tarea en Windows.
 - SQLite es suficiente mientras haya **un solo operador, un solo equipo y el panel en 127.0.0.1**.
 
 ### 4.2 Cuándo migrar (disparadores, no fechas)
@@ -168,22 +174,34 @@ Se migra a PostgreSQL cuando se cumpla **cualquiera** de estas condiciones:
 2. Workers concurrentes (alertas + recolector + análisis en segundo plano) escribiendo a la vez.
 3. Más de ~50 clientes activos, o necesidad de respaldos con recuperación a un punto en el tiempo.
 
-### 4.3 Fase 1: worker de alertas (todavía sobre SQLite)
+### 4.3 Fase 1: worker de alertas (todavía sobre SQLite) — implementada
 
-El worker de alertas se puede construir **antes** de migrar, con un diseño que pase igual a PostgreSQL:
+Construido **antes** de migrar, con un diseño que pasa igual a PostgreSQL (`workers/alertador.py`, esquema v3):
 
-- **Proceso aparte** (Programador de tareas de Windows, cada 30 min, después del recolector), nunca dentro de Streamlit.
-- **Tabla `alertas_enviadas`** con una clave de idempotencia única `(cliente_id, ocid, canal)`: un reintento
-  nunca duplica el mensaje.
-- **Consentimiento explícito (Ley 29733).** El teléfono o el chat del cliente es un dato personal. Se guardan
-  la fecha de consentimiento y el canal, la baja se procesa de inmediato y el número nunca va al log.
-- **Contenido mínimo:** título, entidad, monto y enlace al SEACE. Nunca datos de otros clientes ni análisis completos.
-- **Canales:** Telegram Bot API (simple, gratis) y WhatsApp Business Cloud API (plantillas aprobadas por Meta).
-  Los tokens se leen con `config.secreto()`.
+- **Proceso aparte:** `python -m workers.alertador` desde el Programador de tareas de Windows (cada 30 min,
+  después del recolector) o desde el botón del panel, que lo lanza en subproceso; nunca dentro de Streamlit.
+  `--dry-run` muestra los mensajes sin enviarlos ni registrarlos (el panel lo trae marcado por defecto).
+- **Idempotencia:** `alertas_enviadas` con `UNIQUE(cliente_id, ocid, canal)`. Cada alerta se reserva (`ENVIANDO`)
+  dentro de `BEGIN IMMEDIATE` antes de enviarla, así dos procesos no pueden mandar la misma. Estados:
+  `ENVIADA` (inmutable), `ERROR` (se reintenta), `FALLIDA` (agotó 5 intentos) y `ENVIANDO` (resultado incierto:
+  el proceso murió o la respuesta no llegó a tiempo; no se reintenta). La tabla no admite DELETE.
+- **Consentimiento explícito (Ley 29733):** `clientes.alertas_consentimiento_en` (fecha del primer consentimiento) y
+  `telegram_chat_id`, que la propia base rechaza sin consentimiento. La baja borra ambos de inmediato y el chat
+  nunca va al log ni a la consola.
+- **Contenido:** solo `servicios.texto_mensaje` sobre los cruces que ya pasaron el motor de reglas (título, entidad,
+  departamento, monto, fecha, descripción breve y enlace a las bases). Hasta 5 convocatorias por mensaje y una
+  vez por ejecución; el resto sale en la siguiente. Nunca datos de otros clientes, perfil ni entidades excluidas.
+- **Canales:**
+  - Telegram Bot API (`TELEGRAM_BOT_TOKEN`), en HTML escapado;
+  - webhook genérico (`ALERTAS_WEBHOOK_URL`, https, o http solo para localhost; sin redirecciones), que recibe
+    `cliente_id`, `ocids` y `mensaje`, con firma HMAC-SHA256 opcional (`ALERTAS_WEBHOOK_SECRETO`).
+  WhatsApp va por el webhook (n8n → WhatsApp Business Cloud API, con plantillas aprobadas por Meta), así esta base
+  no guarda teléfonos. Los secretos se leen con `config.secreto()`.
 - **Robustez:**
-  - reintentos con espera exponencial (máximo 5) y luego estado `FALLIDA`, visible en el panel;
-  - respeto de los límites de cada API;
-  - horario silencioso según America/Lima.
+  - en cada ejecución, hasta 3 intentos con espera exponencial (2 y 4 s) ante 429, 5xx o fallos de conexión;
+  - respeta el `retry_after` de Telegram y deja 1 s entre envíos;
+  - entre ejecuciones, máximo 5 intentos y luego `FALLIDA`, visible en el panel;
+  - horario silencioso según America/Lima (`ALERTAS_HORARIO_SILENCIOSO`, por defecto 21-7), con `--ignorar-horario` para forzar.
 - **Sin cobro por alerta** mientras no se defina el modelo comercial. Si algún día se cobra, el cobro pasa por
   `backend/creditos.py` como cualquier otro servicio.
 

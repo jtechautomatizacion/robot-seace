@@ -108,6 +108,8 @@ def modulo_dashboard(con) -> None:
         if ocupado:
             st.info("El recolector ya se está ejecutando en otra sesión.")
 
+    seccion_alertas(con)
+
     st.subheader("🔎 Buscador de licitaciones")
     f1, f2, f3 = st.columns([2, 1, 1])
     texto = f1.text_input("Palabra clave (título o descripción)", placeholder="p.ej. puente supervisión")
@@ -146,6 +148,69 @@ def ejecutar_recolector(paginas: int) -> None:
         except Exception:
             ref = registrar_error("Ejecución del recolector")
             estado.update(label=f"Error inesperado al ejecutar el recolector (ref {ref}).", state="error")
+
+
+ESTADOS_ALERTA = {"ENVIADA": "Enviadas", "ERROR": "Con error (se reintentan)", "FALLIDA": "Fallidas",
+                  "ENVIANDO": "Inciertas (no se reintentan)"}
+
+
+def seccion_alertas(con) -> None:
+    with st.container(border=True):
+        st.subheader("📣 Alertas automáticas")
+        canales = config.alertas_canales_configurados()
+        try:
+            silencio = config.alertas_horario_silencioso()
+            horario = f"{silencio[0]:02d}:00–{silencio[1]:02d}:00 (Lima)" if silencio else "desactivado"
+        except config.ConfiguracionError as e:
+            horario = "inválido"
+            st.warning(str(e))
+        con_alertas = database.clientes_con_alertas(con)
+        st.caption(f"Telegram: {'✓ configurado' if canales['TELEGRAM'] else '✗ falta TELEGRAM_BOT_TOKEN'} · "
+                   f"Webhook: {'✓ configurado' if canales['WEBHOOK'] else '✗ falta ALERTAS_WEBHOOK_URL'} · "
+                   f"Horario silencioso: {horario} · {len(con_alertas)} cliente(s) con consentimiento. "
+                   "Cada convocatoria se avisa una sola vez por cliente y canal; las descartadas por el motor de "
+                   "reglas nunca se envían. Programa `python -m workers.alertador` cada 30 min, después del recolector.")
+        resumen = database.resumen_alertas(con)
+        for col, (estado, etiqueta) in zip(st.columns(len(ESTADOS_ALERTA)), ESTADOS_ALERTA.items()):
+            col.metric(etiqueta, resumen.get(estado, 0))
+        c1, c2, c3 = st.columns([2, 2, 2])
+        simulacro = c1.checkbox("Simulacro (--dry-run): mostrar sin enviar", value=True, key="alertas_simulacro")
+        forzar = c2.checkbox("Ignorar horario silencioso", key="alertas_forzar", disabled=simulacro)
+        ocupado = servicios.alertador_en_ejecucion()
+        if c3.button("📣 Disparar alertas pendientes", type="primary", disabled=ocupado):
+            ejecutar_alertador(simulacro, forzar and not simulacro)
+        if ocupado:
+            st.info("El alertador ya se está ejecutando en otra sesión.")
+        recientes = database.alertas_recientes(con, 50)
+        if recientes:
+            with st.expander(f"Últimas alertas ({len(recientes)})"):
+                st.dataframe(pd.DataFrame([{
+                    "Último intento (Lima)": a_lima(a["fecha_envio"]), "Cliente": a["nombre_empresa"],
+                    "Proceso": a["titulo"], "Canal": a["canal"], "Estado": a["estado"], "Intentos": a["intentos"],
+                } for a in recientes]), hide_index=True, width="stretch")
+
+
+def ejecutar_alertador(simulacro: bool, forzar: bool) -> None:
+    logger().info("Alertador lanzado desde el panel (simulacro=%s, ignorar_horario=%s)", simulacro, forzar)
+    lineas = []
+    with st.status("Simulacro de alertas…" if simulacro else "Enviando alertas…", expanded=True) as estado:
+        generador = servicios.ejecutar_alertador(dry_run=simulacro, ignorar_horario=forzar)
+        try:
+            while True:
+                lineas.append(next(generador))
+        except StopIteration as fin:
+            etiquetas = {0: ("Simulacro completado: no se envió nada" if simulacro else "Alertas procesadas", "complete"),
+                         1: ("Algunas alertas no se pudieron enviar (se reintentarán; detalle en logs/panel.log)", "error"),
+                         2: ("Falta configuración de alertas (ver detalle)", "error")}
+            etiqueta, tipo = etiquetas.get(fin.value, ("El alertador terminó con errores (detalle en logs/panel.log)", "error"))
+            estado.update(label=etiqueta, state=tipo)
+        except servicios.ServicioError as e:
+            estado.update(label=str(e), state="error")
+        except Exception:
+            ref = registrar_error("Ejecución del alertador")
+            estado.update(label=f"Error inesperado al ejecutar el alertador (ref {ref}).", state="error")
+        if lineas:  # st.code: los títulos y descripciones del SEACE nunca se interpretan como Markdown
+            st.code("\n".join(lineas), language=None, wrap_lines=True)
 
 
 def detalle_licitacion(con, licitacion_id: str) -> None:
@@ -196,6 +261,7 @@ def modulo_clientes(con) -> None:
             "experiencia (S/)": c["experiencia_acumulada_soles"],
             # solo el número: los nombres pueden revelar vínculos de parentesco (dato sensible)
             "entidades excluidas": len(reglas_negocio.lista_json(c["entidades_excluidas"])),
+            "alertas": ("Sí · Telegram" if c["telegram_chat_id"] else "Sí") if c["alertas_consentimiento_en"] else "No",
             "rubro_palabras_clave": c["rubro_palabras_clave"], "monto_minimo": c["monto_minimo"],
             "creditos_disponibles": c["creditos_disponibles"], "activo": bool(c["activo"]),
             "creado (Lima)": a_lima(c["creado_en"]),
@@ -203,12 +269,15 @@ def modulo_clientes(con) -> None:
     else:
         st.info("Aún no hay clientes registrados.")
 
-    t_nuevo, t_perfil, t_recarga, t_estado, t_libro = st.tabs(
-        ["➕ Registrar cliente", "🧭 Perfil Ley 32069", "💳 Recargar créditos", "⏸️ Activar / desactivar", "📒 Libro mayor"])
+    t_nuevo, t_perfil, t_alertas, t_recarga, t_estado, t_libro = st.tabs(
+        ["➕ Registrar cliente", "🧭 Perfil Ley 32069", "📣 Alertas", "💳 Recargar créditos", "⏸️ Activar / desactivar",
+         "📒 Libro mayor"])
     with t_nuevo:
         form_nuevo_cliente(con)
     with t_perfil:
         form_perfil_cliente(con, clientes)
+    with t_alertas:
+        form_alertas_cliente(con, clientes)
     with t_recarga:
         form_recarga(con)
     with t_estado:
@@ -292,6 +361,39 @@ def form_perfil_cliente(con, clientes) -> None:
     else:
         logger().info("Perfil Ley 32069 actualizado: cliente=%s", cliente["id"])  # sin los valores (datos sensibles)
         flash(f"Perfil de {cliente['nombre_empresa']} actualizado.")
+        st.rerun()
+
+
+def form_alertas_cliente(con, clientes) -> None:
+    if not clientes:
+        st.info("No hay clientes.")
+        return
+    st.info("**Ley N° 29733.** El chat de Telegram es un dato personal: regístralo solo con el consentimiento expreso "
+            "del cliente y para enviarle alertas de convocatorias. Si retira el consentimiento, desmarca la casilla: "
+            "el chat se borra de inmediato. El chat nunca se escribe en los logs.")
+    mapa = {c["id"]: c for c in clientes}
+    cliente = mapa[st.selectbox("Cliente", list(mapa), format_func=lambda i: etiqueta_cliente(mapa[i]),
+                                key="alertas_cliente")]
+    if cliente["alertas_consentimiento_en"]:
+        st.caption(f"Consentimiento registrado el {a_lima(cliente['alertas_consentimiento_en'])} (Lima).")
+    with st.form(f"alertas_{cliente['id']}"):
+        consentimiento = st.checkbox("El cliente dio su consentimiento expreso para recibir alertas automáticas",
+                                     value=bool(cliente["alertas_consentimiento_en"]), key=f"alertas_ok_{cliente['id']}")
+        chat = st.text_input("Chat ID de Telegram (opcional si solo usas el webhook)", max_chars=20,
+                             value=cliente["telegram_chat_id"] or "", key=f"alertas_chat_{cliente['id']}",
+                             help="Numérico (p. ej. 123456789, o -100… para un grupo). El cliente escribe /start al bot "
+                                  "y el chat_id aparece en getUpdates. El webhook recibe solo el id del cliente.")
+        enviar = st.form_submit_button("Guardar alertas", type="primary")
+    if not enviar:
+        return
+    try:
+        database.actualizar_alertas_cliente(con, int(cliente["id"]), telegram_chat_id=chat, consentimiento=consentimiento)
+    except ValueError as e:
+        st.error(str(e))
+    else:
+        logger().info("Alertas actualizadas: cliente=%s consentimiento=%s", cliente["id"], consentimiento)  # sin chat_id
+        flash(f"Alertas de {cliente['nombre_empresa']} " + ("activadas." if consentimiento else
+                                                            "desactivadas: se borró el chat y el consentimiento."))
         st.rerun()
 
 

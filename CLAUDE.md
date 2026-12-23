@@ -20,8 +20,8 @@ robot-seace/
 ├── frontend/   panel_admin.py                    (1 · Presentación)
 ├── backend/    config, database, creditos, auth, archivos, utilidades, servicios,
 │               lector_pdf, privacidad_pii, cerebro_ia, reglas_negocio (2 · Servicios / Seguridad)
-├── workers/    recolector.py, ocds.py            (3 · Workers)
-├── tests/      prueba_creditos, prueba_ia, prueba_panel, probar_api
+├── workers/    recolector.py, ocds.py, alertador.py (3 · Workers)
+├── tests/      prueba_creditos, prueba_ia, prueba_alertas, prueba_panel, probar_api
 ├── data/       seace.db, borradores_clientes/, cvs_privados/, logs/   (4 · Persistencia; ignorado por git)
 ├── .streamlit/config.toml · .env (no se sube) · .env.example · requirements.txt
 └── CLAUDE.md · ARQUITECTURA.md
@@ -31,7 +31,7 @@ robot-seace/
   `from backend.utilidades import logger`, `from workers import ocds`. Nunca `import config` suelto: crearía un
   segundo módulo con otro estado y las pruebas (que sustituyen `config.DATA_DIR`, `cerebro_ia.crear_cliente`…)
   dejarían de aislarse.
-- Los puntos de entrada (`frontend/panel_admin.py`, `workers/recolector.py`, `tests/*.py`) añaden la raíz a
+- Los puntos de entrada (`frontend/panel_admin.py`, `workers/recolector.py`, `workers/alertador.py`, `tests/*.py`) añaden la raíz a
   `sys.path`; se ejecutan **desde la raíz** (ver Comandos).
 - `config.BASE_DIR` = raíz (`.env`, `.streamlit/`); `config.DATA_DIR` = `data/` (variable `DATA_DIR`). Las rutas de
   `entregables_cliente.ruta_archivo` se guardan **relativas a `DATA_DIR`**.
@@ -46,10 +46,11 @@ robot-seace/
 | `backend/creditos.py` | `recargar_creditos` / `consumir_creditos` / `reembolsar_creditos` / `verificar_cuadre` (atómicos) |
 | `workers/ocds.py` | Limpieza de texto (`¿` usado como comilla/guion en el origen) y parseo de releases OCDS |
 | `workers/recolector.py` | Descarga la API OCDS del OECE (UA `Mozilla/5.0`, pausas aleatorias 1.5–3 s) y hace UPSERT por `ocid` |
+| `workers/alertador.py` | Alertas automáticas por Telegram Bot API y webhook genérico (n8n/WhatsApp): cruces compatibles (motor de reglas) aún no alertados, mensaje solo con `servicios.texto_mensaje`, `--dry-run`, idempotencia por `alertas_enviadas` |
 | `backend/auth.py` | Login con `hmac.compare_digest`, bloqueo 5 intentos/60 s (sesión + global), inactividad 30 min |
 | `backend/archivos.py` | Archivos privados por cliente: nombres saneados, firma `%PDF-`, nunca sobrescribe |
 | `backend/utilidades.py` | Hora de Lima, `data/logs/panel.log`, exportación CSV/Excel sin inyección de fórmulas |
-| `backend/servicios.py` | Cruces, ejecución del recolector (`python -m workers.recolector`), servicios con crédito (cobro → producción → reembolso si falla), Word |
+| `backend/servicios.py` | Cruces, ejecución de los workers en subproceso (`python -m workers.recolector` / `workers.alertador`), servicios con crédito (cobro → producción → reembolso si falla), Word |
 | `frontend/panel_admin.py` | Solo interfaz (4 módulos). Sin lógica de negocio ni SQL de escritura |
 | `backend/lector_pdf.py` | Descarga blindada de bases (https, dominios permitidos, 45 s, 50 MB, SHA-256), `cargar_pdf_manual` (mismas verificaciones para PDFs subidos), extracción `[PÁGINA N]` y aduana `validar_texto_extraible` (rechaza escaneos sin texto antes de cobrar) |
 | `backend/privacidad_pii.py` | Anonimización local de CVs (Ley N° 29733), `nombres_a_ocultar` + `separar_nombres`, verificación fail-closed `verificar_sin_pii` |
@@ -129,8 +130,10 @@ pip install -r requirements.txt
 # Todo desde la raíz del proyecto
 streamlit run frontend/panel_admin.py     # requiere ADMIN_PANEL_PASSWORD (>= 12 caracteres) en .env
 python -m workers.recolector --paginas 5  # actualiza licitaciones
+python -m workers.alertador --dry-run     # simulacro de alertas (sin --dry-run envía; programar cada 30 min tras el recolector)
 python tests/prueba_creditos.py           # libro mayor, triggers y concurrencia (base temporal)
 python tests/prueba_panel.py              # panel de punta a punta con AppTest (entorno aislado; simula la subida de bases y el 403)
+python tests/prueba_alertas.py           # migración v3, consentimiento, --dry-run, Telegram/webhook con HTTP falso, duplicados, exclusiones
 python tests/prueba_ia.py                 # PII y nombres, esquemas, descarga/subida, extracción, aduana de escaneos, flujo híbrido e IA con cliente falso (sin gastar API)
 ```
 
@@ -143,11 +146,17 @@ Las pruebas usan bases y carpetas temporales: nunca crear clientes de prueba en 
 - Esquemas JSON de la IA: todos los campos `required`, `additionalProperties: false`, sin `null`
   (usar `"NO ESPECIFICADO EN LAS BASES"` y página `0`).
 - Al cambiar el esquema de la BD, subir `ESQUEMA_VERSION` y añadir la migración en `database.MIGRACIONES` (se respalda
-  sola y va en una transacción). `ESQUEMA` es el v1 y no se edita. Versión actual: **2** (perfil Ley 32069 en `clientes`).
+  sola y va en una transacción). `ESQUEMA` es el v1 y no se edita. Versión actual: **3** (v2: perfil Ley 32069 en `clientes`; v3: alertas, `alertas_enviadas`).
 - **Semáforo:** Claude evalúa solo las bases (análisis genérico, cacheado por SHA-256 y compartido entre clientes);
   `reglas_negocio.evaluar_semaforo` lo combina con el perfil de cada cliente y **solo puede empeorarlo**. Nunca guardar
   datos de un cliente en `analisis_bases_cache` ni enviar su perfil comercial a la API. `entidades_excluidas` puede
   revelar parentescos: no va a logs ni a la IA; el panel solo muestra cuántas hay.
+- **Alertas (Ley N° 29733):** solo a clientes activos con `alertas_consentimiento_en`; la baja borra chat y fecha.
+  `telegram_chat_id`, `TELEGRAM_BOT_TOKEN` y `ALERTAS_WEBHOOK_URL` nunca van a logs ni a la consola (`_sin_secretos`).
+  El texto sale solo de `servicios.texto_mensaje` sobre cruces ya filtrados por el motor de reglas. Una alerta por
+  `(cliente_id, ocid, canal)`: se reserva (`ENVIANDO`) antes de enviar y, si el resultado es incierto, no se reintenta
+  (mejor perder un aviso que duplicarlo). `alertas_enviadas` no admite DELETE y una `ENVIADA` no se modifica.
+  El webhook recibe `cliente_id` y resuelve el destinatario de su lado: esta base no guarda teléfonos. Sin cobro por alerta.
 
 ## Reels de Facebook (JTech) — reglas obligatorias
 

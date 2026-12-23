@@ -11,7 +11,7 @@ rechazan cualquier saldo que no cuadre con el libro mayor y cualquier saldo nega
 import sqlite3
 from contextlib import contextmanager
 
-import database
+from backend import database
 
 MAX_POR_OPERACION = 100_000  # tope de seguridad contra errores de tipeo (p.ej. 10000 en vez de 10)
 MAX_TEXTO = 500

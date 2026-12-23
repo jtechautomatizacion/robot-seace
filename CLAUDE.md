@@ -5,31 +5,55 @@ Sistema de monitoreo y análisis de licitaciones del SEACE (Perú, Ley N° 32069
 
 ## Arquitectura
 
-- **Python 3.12 + SQLite** (`seace.db`) en modo **WAL**, `foreign_keys=ON`, `synchronous=FULL`.
+- **Python 3.12 + SQLite** (`data/seace.db`) en modo **WAL**, `foreign_keys=ON`, `synchronous=FULL`.
   Transacciones explícitas con `database.transaccion()` (`BEGIN IMMEDIATE`); la conexión usa `isolation_level=None`.
 - **Libro mayor de créditos inmutable**, protegido por **triggers** en la propia base (ver regla 2).
-- **Streamlit** (`panel_admin.py`) escuchando solo en **127.0.0.1** (`.streamlit/config.toml`), con login propio.
+- **Streamlit** (`frontend/panel_admin.py`) escuchando solo en **127.0.0.1** (`.streamlit/config.toml`), con login propio.
 - **Claude** vía SDK oficial `anthropic` 2.x (API `2026-10-21`): salida JSON con esquema estricto.
 - Fechas: **UTC en la BD** (`CURRENT_TIMESTAMP`), **America/Lima en la interfaz** (`utilidades.a_lima`).
 - Datos públicos (licitaciones) en tablas globales; datos de clientes siempre filtrados por `cliente_id`.
+
+## Estructura por capas
+
+```
+robot-seace/
+├── frontend/   panel_admin.py                    (1 · Presentación)
+├── backend/    config, database, creditos, auth, archivos, utilidades, servicios,
+│               lector_pdf, privacidad_pii, cerebro_ia (2 · Servicios / Seguridad)
+├── workers/    recolector.py, ocds.py            (3 · Workers)
+├── tests/      prueba_creditos, prueba_ia, prueba_panel, probar_api
+├── data/       seace.db, borradores_clientes/, cvs_privados/, logs/   (4 · Persistencia; ignorado por git)
+├── .streamlit/config.toml · .env (no se sube) · .env.example · requirements.txt
+└── CLAUDE.md · ARQUITECTURA.md
+```
+
+- **Importaciones absolutas desde la raíz**, siempre iguales: `from backend import config`,
+  `from backend.utilidades import logger`, `from workers import ocds`. Nunca `import config` suelto: crearía un
+  segundo módulo con otro estado y las pruebas (que sustituyen `config.DATA_DIR`, `cerebro_ia.crear_cliente`…)
+  dejarían de aislarse.
+- Los puntos de entrada (`frontend/panel_admin.py`, `workers/recolector.py`, `tests/*.py`) añaden la raíz a
+  `sys.path`; se ejecutan **desde la raíz** (ver Comandos).
+- `config.BASE_DIR` = raíz (`.env`, `.streamlit/`); `config.DATA_DIR` = `data/` (variable `DATA_DIR`). Las rutas de
+  `entregables_cliente.ruta_archivo` se guardan **relativas a `DATA_DIR`**.
+- Dependencia conocida: `backend/database.py` importa `workers.ocds` (parseo de releases al migrar la Fase 1).
 
 ## Mapa de módulos
 
 | Módulo | Responsabilidad |
 |---|---|
-| `config.py` | Lee `.env` / entorno. `secreto()`, `ia_simulada()`, `modelo_claude()`, `ruta_dentro_de()` (anti path traversal) |
-| `database.py` | Esquema, migraciones (`PRAGMA user_version`), triggers, consultas. Todo SQL parametrizado |
-| `creditos.py` | `recargar_creditos` / `consumir_creditos` / `reembolsar_creditos` / `verificar_cuadre` (atómicos) |
-| `ocds.py` | Limpieza de texto (`¿` usado como comilla/guion en el origen) y parseo de releases OCDS |
-| `recolector.py` | Descarga la API OCDS del OECE (UA `Mozilla/5.0`, pausas aleatorias 1.5–3 s) y hace UPSERT por `ocid` |
-| `auth.py` | Login con `hmac.compare_digest`, bloqueo 5 intentos/60 s (sesión + global), inactividad 30 min |
-| `archivos.py` | Archivos privados por cliente: nombres saneados, firma `%PDF-`, nunca sobrescribe |
-| `utilidades.py` | Hora de Lima, `logs/panel.log`, exportación CSV/Excel sin inyección de fórmulas |
-| `servicios.py` | Cruces, ejecución del recolector, servicios con crédito (cobro → producción → reembolso si falla), Word |
-| `panel_admin.py` | Solo interfaz (4 módulos). Sin lógica de negocio ni SQL de escritura |
-| `lector_pdf.py` | Descarga blindada de bases (https, dominios permitidos, 45 s, 50 MB, SHA-256), `cargar_pdf_manual` (mismas verificaciones para PDFs subidos), extracción `[PÁGINA N]` y aduana `validar_texto_extraible` (rechaza escaneos sin texto antes de cobrar) |
-| `privacidad_pii.py` | Anonimización local de CVs (Ley N° 29733), `nombres_a_ocultar` + `separar_nombres`, verificación fail-closed `verificar_sin_pii` |
-| `cerebro_ia.py` | Prompts, esquemas JSON, validación local, `analizar_bases_pdf`, `generar_borrador_propuesta` |
+| `backend/config.py` | Lee `.env` / entorno. `BASE_DIR`, `DATA_DIR`, `secreto()`, `ia_simulada()`, `modelo_claude()`, `ruta_dentro_de()` (anti path traversal) |
+| `backend/database.py` | Esquema, migraciones (`PRAGMA user_version`), triggers, consultas. Todo SQL parametrizado |
+| `backend/creditos.py` | `recargar_creditos` / `consumir_creditos` / `reembolsar_creditos` / `verificar_cuadre` (atómicos) |
+| `workers/ocds.py` | Limpieza de texto (`¿` usado como comilla/guion en el origen) y parseo de releases OCDS |
+| `workers/recolector.py` | Descarga la API OCDS del OECE (UA `Mozilla/5.0`, pausas aleatorias 1.5–3 s) y hace UPSERT por `ocid` |
+| `backend/auth.py` | Login con `hmac.compare_digest`, bloqueo 5 intentos/60 s (sesión + global), inactividad 30 min |
+| `backend/archivos.py` | Archivos privados por cliente: nombres saneados, firma `%PDF-`, nunca sobrescribe |
+| `backend/utilidades.py` | Hora de Lima, `data/logs/panel.log`, exportación CSV/Excel sin inyección de fórmulas |
+| `backend/servicios.py` | Cruces, ejecución del recolector (`python -m workers.recolector`), servicios con crédito (cobro → producción → reembolso si falla), Word |
+| `frontend/panel_admin.py` | Solo interfaz (4 módulos). Sin lógica de negocio ni SQL de escritura |
+| `backend/lector_pdf.py` | Descarga blindada de bases (https, dominios permitidos, 45 s, 50 MB, SHA-256), `cargar_pdf_manual` (mismas verificaciones para PDFs subidos), extracción `[PÁGINA N]` y aduana `validar_texto_extraible` (rechaza escaneos sin texto antes de cobrar) |
+| `backend/privacidad_pii.py` | Anonimización local de CVs (Ley N° 29733), `nombres_a_ocultar` + `separar_nombres`, verificación fail-closed `verificar_sin_pii` |
+| `backend/cerebro_ia.py` | Prompts, esquemas JSON, validación local, `analizar_bases_pdf`, `generar_borrador_propuesta` |
 
 ## Reglas de seguridad innegociables
 
@@ -51,8 +75,8 @@ Sistema de monitoreo y análisis de licitaciones del SEACE (Perú, Ley N° 32069
    real ignora y reemplaza los `MOCK:`; `obtener_analisis_por_hash` excluye `MOCK:`.
 
 Además:
-- Sin secretos en el código: todo por `config.secreto()`; `.env`, `*.db`, `logs/`, `borradores_clientes/*`
-  y `cvs_privados/*` están en `.gitignore`.
+- Sin secretos en el código: todo por `config.secreto()`. `.gitignore` bloquea `.env`, `*.db*`, `*.bak*`, `logs/`
+  y **todo `data/` por defecto** (solo se suben los `.gitkeep` de `data/borradores_clientes/` y `data/cvs_privados/`).
 - Toda ruta de archivo se valida con `config.ruta_dentro_de()` / `archivos.ruta_en_carpeta_cliente()`.
 - Validar antes de cobrar (incluida la aduana de texto del PDF); si algo falla después del cobro,
   `ejecutar_servicio` reembolsa automáticamente. Todo rechazo previsible va antes del cobro: un reembolso
@@ -97,14 +121,15 @@ de 2+ palabras y «título + apellido» (p. ej. «Ing. Mamani»), sin distinguir
 
 ```bash
 pip install -r requirements.txt
-streamlit run panel_admin.py        # requiere ADMIN_PANEL_PASSWORD (>= 12 caracteres) en .env
-python recolector.py --paginas 5    # actualiza licitaciones
-python prueba_creditos.py           # libro mayor, triggers y concurrencia (base temporal)
-python prueba_panel.py              # panel de punta a punta con AppTest (entorno aislado; simula la subida de bases y el 403)
-python prueba_ia.py                 # PII y nombres, esquemas, descarga/subida, extracción, aduana de escaneos, flujo híbrido e IA con cliente falso (sin gastar API)
+# Todo desde la raíz del proyecto
+streamlit run frontend/panel_admin.py     # requiere ADMIN_PANEL_PASSWORD (>= 12 caracteres) en .env
+python -m workers.recolector --paginas 5  # actualiza licitaciones
+python tests/prueba_creditos.py           # libro mayor, triggers y concurrencia (base temporal)
+python tests/prueba_panel.py              # panel de punta a punta con AppTest (entorno aislado; simula la subida de bases y el 403)
+python tests/prueba_ia.py                 # PII y nombres, esquemas, descarga/subida, extracción, aduana de escaneos, flujo híbrido e IA con cliente falso (sin gastar API)
 ```
 
-Las pruebas usan bases y carpetas temporales: nunca crear clientes de prueba en `seace.db`
+Las pruebas usan bases y carpetas temporales: nunca crear clientes de prueba en `data/seace.db`
 (el libro mayor es inmutable y quedarían para siempre).
 
 ## Convenciones
@@ -135,6 +160,6 @@ quedaba: fallaron el gancho y la duración. La plantilla de producción vigente 
    dicho con la voz y visible como botón. Comentario fijado con el enlace; responder en los primeros 30 min.
 
 **Datos reales y privacidad.** Un Reel nunca muestra datos personales ni de clientes reales (`privacidad_pii.py`
-sigue vigente): ni RUC, ni correos, ni teléfonos, ni borradores de `borradores_clientes/`. Se graba con datos
-sintéticos; nunca con `seace.db` real ni con credenciales del SEACE. No se prometen cifras que no se hayan
+sigue vigente): ni RUC, ni correos, ni teléfonos, ni borradores de `data/borradores_clientes/`. Se graba con datos
+sintéticos; nunca con `data/seace.db` real ni con credenciales del SEACE. No se prometen cifras que no se hayan
 medido (ahorro de horas, etc.). Medir un solo cambio por Reel (reproducciones de 3 s y retención por segundo).

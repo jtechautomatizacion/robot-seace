@@ -5,7 +5,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 
-import config
+from backend import config
 
 try:
     from zoneinfo import ZoneInfo
@@ -50,7 +50,7 @@ def logger() -> logging.Logger:
     """Logger del panel en logs/panel.log (rotativo). Nunca registrar contraseñas ni claves."""
     log = logging.getLogger("panel_seace")
     if not log.handlers:
-        config.CARPETA_LOGS.mkdir(exist_ok=True)
+        config.CARPETA_LOGS.mkdir(parents=True, exist_ok=True)
         h = RotatingFileHandler(config.CARPETA_LOGS / "panel.log", maxBytes=2_000_000, backupCount=5, encoding="utf-8")
         h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         log.addHandler(h)

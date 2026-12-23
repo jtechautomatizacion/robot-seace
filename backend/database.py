@@ -18,8 +18,8 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-import config
-import ocds
+from backend import config
+from workers import ocds
 
 ESQUEMA_VERSION = 1
 
@@ -341,7 +341,8 @@ def registrar_entregable(con, cliente_id: int, licitacion_id: str, tipo_entregab
     with transaccion(con):
         cur = con.execute(
             "INSERT INTO entregables_cliente (cliente_id, licitacion_id, tipo_entregable, ruta_archivo) VALUES (?, ?, ?, ?)",
-            (cliente_id, licitacion_id, tipo_entregable, str(ruta.relative_to(config.BASE_DIR))),
+            # relativa a DATA_DIR: la carpeta de datos se puede reubicar sin reescribir la BD
+            (cliente_id, licitacion_id, tipo_entregable, ruta.relative_to(config.DATA_DIR.resolve()).as_posix()),
         )
     return cur.lastrowid
 

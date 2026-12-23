@@ -14,8 +14,8 @@ import time
 
 import streamlit as st
 
-import config
-from utilidades import logger
+from backend import config
+from backend.utilidades import logger
 
 MAX_INTENTOS = 5
 BLOQUEO_SEGUNDOS = 60

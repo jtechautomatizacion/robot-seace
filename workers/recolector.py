@@ -5,15 +5,20 @@
 - Pausa aleatoria de 1.5 a 3 s entre peticiones; ante 429 respeta Retry-After y ante 403
   repetido se detiene en lugar de insistir.
 
-Uso:
-    python recolector.py                 # 5 páginas (100 licitaciones)
-    python recolector.py --paginas 2
+Uso (desde la raíz del proyecto):
+    python -m workers.recolector                 # 5 páginas (100 licitaciones)
+    python -m workers.recolector --paginas 2     # también vale: python workers/recolector.py
 """
 import argparse
 import json
 import random
 import sys
 import time
+from pathlib import Path
+
+_RAIZ = str(Path(__file__).resolve().parents[1])
+if _RAIZ not in sys.path:  # permite `python workers/recolector.py` además de `python -m workers.recolector`
+    sys.path.insert(0, _RAIZ)
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -25,9 +30,9 @@ except ImportError:
     print("ERROR: falta la librería 'requests'.\nInstálala con:   python -m pip install requests")
     sys.exit(1)
 
-import config
-import database
-import ocds
+from backend import config
+from backend import database
+from workers import ocds
 
 URL = "https://contratacionesabiertas.oece.gob.pe/api/v1/releases"
 HEADERS = {"User-Agent": "Mozilla/5.0", "Accept": "application/json"}

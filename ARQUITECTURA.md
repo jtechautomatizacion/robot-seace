@@ -4,7 +4,7 @@ Documento vivo: describe cómo está construido el sistema **hoy** y hacia dónd
 Las reglas obligatorias de código y seguridad están en [`CLAUDE.md`](CLAUDE.md); si este documento y
 `CLAUDE.md` discrepan, manda `CLAUDE.md` y hay que corregir este archivo.
 
-*Última revisión: 22-dic-2026, esquema de BD versión 1 (`PRAGMA user_version`).*
+*Última revisión: 22-dic-2026 (reorganización en capas), esquema de BD versión 1 (`PRAGMA user_version`).*
 
 ---
 
@@ -20,28 +20,28 @@ flowchart TB
     end
 
     subgraph P["1 · Presentación"]
-        PANEL["panel_admin.py (Streamlit, solo 127.0.0.1)"]
-        AUTH["auth.py (login, bloqueo, inactividad)"]
+        PANEL["frontend/panel_admin.py<br/>(Streamlit, solo 127.0.0.1)"]
+        AUTH["backend/auth.py<br/>(login, bloqueo, inactividad)"]
     end
 
     subgraph S["2 · Servicios / Seguridad"]
-        SERV["servicios.py<br/>(orquestación: validar → cobrar → producir → reembolsar)"]
-        LECTOR["lector_pdf.py<br/>(descarga blindada, aduana de texto)"]
-        PII["privacidad_pii.py<br/>(anonimización local, fail-closed)"]
-        IA["cerebro_ia.py<br/>(prompts, esquemas, validación)"]
-        CRED["creditos.py<br/>(movimientos atómicos)"]
-        ARCH["archivos.py + config.py<br/>(rutas seguras, secretos)"]
+        SERV["backend/servicios.py<br/>(orquestación: validar → cobrar → producir → reembolsar)"]
+        LECTOR["backend/lector_pdf.py<br/>(descarga blindada, aduana de texto)"]
+        PII["backend/privacidad_pii.py<br/>(anonimización local, fail-closed)"]
+        IA["backend/cerebro_ia.py<br/>(prompts, esquemas, validación)"]
+        CRED["backend/creditos.py<br/>(movimientos atómicos)"]
+        ARCH["backend/archivos.py + config.py<br/>(rutas seguras, secretos)"]
     end
 
     subgraph W["3 · Workers"]
-        RECO["recolector.py<br/>(subproceso, 1 a la vez)"]
+        RECO["workers/recolector.py + ocds.py<br/>(subproceso, 1 a la vez)"]
         ALERT["Worker de alertas<br/>(PLANIFICADO, no existe)"]
     end
 
     subgraph D["4 · Persistencia"]
-        DB[("seace.db: SQLite WAL<br/>triggers del libro mayor")]
-        FS[("borradores_clientes/ · cvs_privados/<br/>(carpeta por cliente)")]
-        LOG[("logs/panel.log")]
+        DB[("data/seace.db: SQLite WAL<br/>triggers del libro mayor")]
+        FS[("data/borradores_clientes/ · data/cvs_privados/<br/>(carpeta por cliente)")]
+        LOG[("data/logs/panel.log")]
     end
 
     PANEL --> AUTH
@@ -66,14 +66,19 @@ flowchart TB
 
 | Capa | Módulos | Responsabilidad | Lo que **no** hace |
 |---|---|---|---|
-| **1. Presentación** | `panel_admin.py`, `auth.py` | Interfaz del operador (4 módulos), login con `hmac.compare_digest`, bloqueo de 5 intentos / 60 s, cierre por 30 min de inactividad | No tiene lógica de negocio ni SQL de escritura |
-| **2. Servicios / Seguridad** | `servicios.py`, `lector_pdf.py`, `privacidad_pii.py`, `cerebro_ia.py`, `creditos.py`, `archivos.py`, `config.py`, `ocds.py`, `utilidades.py` | Reglas de negocio y todas las aduanas de seguridad; orquesta cada servicio con crédito | No guarda credenciales SEACE ni firmas; no se salta los triggers |
-| **3. Workers** | `recolector.py` (hoy); worker de alertas (planificado) | Trabajo fuera de la petición del operador: recolectar licitaciones; en el futuro, avisar a clientes | El recolector no toca datos de clientes; solo tablas públicas |
-| **4. Persistencia** | `database.py`, `seace.db`, carpetas privadas, `logs/` | SQLite en WAL (`foreign_keys=ON`, `synchronous=FULL`), migraciones con respaldo, libro mayor inmutable por triggers | Nada de datos de clientes en tablas globales; todo filtrado por `cliente_id` |
+| **1. Presentación** — `frontend/` | `frontend/panel_admin.py` (usa `backend/auth.py` como guardia de acceso) | Interfaz del operador (4 módulos), login con `hmac.compare_digest`, bloqueo de 5 intentos / 60 s, cierre por 30 min de inactividad | No tiene lógica de negocio ni SQL de escritura |
+| **2. Servicios / Seguridad** — `backend/` | `servicios`, `lector_pdf`, `privacidad_pii`, `cerebro_ia`, `creditos`, `archivos`, `auth`, `config`, `utilidades` | Reglas de negocio y todas las aduanas de seguridad; orquesta cada servicio con crédito | No guarda credenciales SEACE ni firmas; no se salta los triggers |
+| **3. Workers** — `workers/` | `recolector.py` + `ocds.py` (parseo OCDS) hoy; worker de alertas (planificado) | Trabajo fuera de la petición del operador: recolectar licitaciones; en el futuro, avisar a clientes | El recolector no toca datos de clientes; solo tablas públicas |
+| **4. Persistencia** — `data/` | `backend/database.py` (esquema, triggers, consultas) + `data/seace.db`, carpetas privadas y `data/logs/` | SQLite en WAL (`foreign_keys=ON`, `synchronous=FULL`), migraciones con respaldo, libro mayor inmutable por triggers | Nada de datos de clientes en tablas globales; todo filtrado por `cliente_id` |
 
 **Datos públicos y privados.** Licitaciones, ítems, documentos y la caché de análisis son públicos y van
 en tablas globales. Clientes, movimientos y entregables son privados, siempre ligados a `cliente_id`.
-Los CVs y borradores viven en disco, en `carpeta/<cliente_id>/`, nunca en la BD.
+Los CVs y borradores viven en disco, en `data/<carpeta>/cliente_<id>/`, nunca en la BD.
+
+**Organización del código.** Cada capa es un paquete (`frontend/`, `backend/`, `workers/`, `tests/`) con
+importaciones absolutas desde la raíz (`from backend import config`). Los datos están fuera del código, en
+`data/`, que git bloquea por defecto. `backend/database.py` importa `workers.ocds` para parsear releases; es la
+única dependencia de `backend` hacia `workers` y conviene moverla a `backend/` si el parseo crece.
 
 ---
 
@@ -123,16 +128,16 @@ sequenceDiagram
 
 | # | Aduana | Dónde | Qué bloquea | Si falla | Prueba |
 |---|---|---|---|---|---|
-| 1 | **Libro mayor atómico e inmutable** | Triggers en `database.py` + `creditos.py` | UPDATE/DELETE de movimientos, saldos incoherentes, saldo de cliente sin respaldo, clientes con saldo inicial ≠ 0 | La BD aborta la transacción (`BEGIN IMMEDIATE` + rollback) | `prueba_creditos.py` (incluye concurrencia) |
-| 2 | **Aduana de texto pre-cobro** | `lector_pdf.validar_texto_extraible` ← `servicios._aduana_texto` | PDFs escaneados en imagen (también los que solo traen el sello «Firmado digitalmente por…»): < 300 caracteres alfanuméricos útiles o < 25 % de páginas con ≥ 200 | `ServicioError` antes de `consumir_creditos`: **saldo y movimientos intactos** | `prueba_ia.py` → `test_aduana_*`, `test_8e`, `test_8f`, `test_8g` |
-| 3 | **Anti-prompt injection** (Rule 3) | `cerebro_ia.py` | Instrucciones ocultas en las bases del SEACE | El texto va solo dentro de `<bases_licitacion>` con las etiquetas neutralizadas; la respuesta se valida contra un esquema estricto (`additionalProperties: false`) y el rango real de páginas; si no cuadra, no se guarda y se reembolsa | `prueba_ia.py` → `TestCerebroIA`, `TestEsquemas` |
-| 4 | **PII, Ley N° 29733** (Rule 4) | `privacidad_pii.py` | DNI, correos, teléfonos, RUC 10…, direcciones y nombres indicados por el operador (con sus variantes) saliendo hacia Anthropic | **Fail-closed:** si `verificar_sin_pii` no devuelve `[]`, no se envía nada. Los nombres de archivo de los CVs no salen y los nombres ocultos no van al log | `prueba_ia.py` → `TestAnonimizacionPII`, `test_4`, `test_8d` |
-| 5 | **Descarga blindada (anti-SSRF / DoS)** | `lector_pdf.descargar_pdf` | URLs no https, dominios no permitidos, credenciales embebidas, redirecciones a otros dominios, > 50 MB, > 45 s, no-PDF | `ErrorDescarga` / `ErrorPDF` antes del cobro | `prueba_ia.py` → `TestDescargaPDF` |
-| 6 | **Separación MOCK / real** (Rule 5) | `servicios._obtener_analisis`, `database.obtener_analisis_por_hash` | Que un análisis simulado pase por real o lo pise | El modo simulado no escribe sobre análisis reales; el real ignora los `MOCK:` | `prueba_ia.py` → `test_1`–`test_3` |
-| 7 | **Archivos privados** | `archivos.py`, `config.ruta_dentro_de` | Path traversal, nombres maliciosos, sobrescritura, archivos que no son PDF | Excepción; nunca se escribe fuera de `carpeta/<cliente_id>/` | `prueba_panel.py` |
-| 8 | **Acceso al panel** | `auth.py`, `.streamlit/config.toml` | Acceso desde la red, fuerza bruta, sesiones abandonadas | Solo 127.0.0.1; bloqueo; cierre por inactividad | `prueba_panel.py` (bloqueo por sesión y global); 127.0.0.1 e inactividad se revisan por configuración |
+| 1 | **Libro mayor atómico e inmutable** | Triggers en `database.py` + `creditos.py` | UPDATE/DELETE de movimientos, saldos incoherentes, saldo de cliente sin respaldo, clientes con saldo inicial ≠ 0 | La BD aborta la transacción (`BEGIN IMMEDIATE` + rollback) | `tests/prueba_creditos.py` (incluye concurrencia) |
+| 2 | **Aduana de texto pre-cobro** | `lector_pdf.validar_texto_extraible` ← `servicios._aduana_texto` | PDFs escaneados en imagen (también los que solo traen el sello «Firmado digitalmente por…»): < 300 caracteres alfanuméricos útiles o < 25 % de páginas con ≥ 200 | `ServicioError` antes de `consumir_creditos`: **saldo y movimientos intactos** | `tests/prueba_ia.py` → `test_aduana_*`, `test_8e`, `test_8f`, `test_8g` |
+| 3 | **Anti-prompt injection** (Rule 3) | `cerebro_ia.py` | Instrucciones ocultas en las bases del SEACE | El texto va solo dentro de `<bases_licitacion>` con las etiquetas neutralizadas; la respuesta se valida contra un esquema estricto (`additionalProperties: false`) y el rango real de páginas; si no cuadra, no se guarda y se reembolsa | `tests/prueba_ia.py` → `TestCerebroIA`, `TestEsquemas` |
+| 4 | **PII, Ley N° 29733** (Rule 4) | `privacidad_pii.py` | DNI, correos, teléfonos, RUC 10…, direcciones y nombres indicados por el operador (con sus variantes) saliendo hacia Anthropic | **Fail-closed:** si `verificar_sin_pii` no devuelve `[]`, no se envía nada. Los nombres de archivo de los CVs no salen y los nombres ocultos no van al log | `tests/prueba_ia.py` → `TestAnonimizacionPII`, `test_4`, `test_8d` |
+| 5 | **Descarga blindada (anti-SSRF / DoS)** | `lector_pdf.descargar_pdf` | URLs no https, dominios no permitidos, credenciales embebidas, redirecciones a otros dominios, > 50 MB, > 45 s, no-PDF | `ErrorDescarga` / `ErrorPDF` antes del cobro | `tests/prueba_ia.py` → `TestDescargaPDF` |
+| 6 | **Separación MOCK / real** (Rule 5) | `servicios._obtener_analisis`, `database.obtener_analisis_por_hash` | Que un análisis simulado pase por real o lo pise | El modo simulado no escribe sobre análisis reales; el real ignora los `MOCK:` | `tests/prueba_ia.py` → `test_1`–`test_3` |
+| 7 | **Archivos privados** | `archivos.py`, `config.ruta_dentro_de` | Path traversal, nombres maliciosos, sobrescritura, archivos que no son PDF | Excepción; nunca se escribe fuera de `data/<carpeta>/cliente_<id>/` | `tests/prueba_panel.py` |
+| 8 | **Acceso al panel** | `auth.py`, `.streamlit/config.toml` | Acceso desde la red, fuerza bruta, sesiones abandonadas | Solo 127.0.0.1; bloqueo; cierre por inactividad | `tests/prueba_panel.py` (bloqueo por sesión y global); 127.0.0.1 e inactividad se revisan por configuración |
 | 9 | **Secretos y repositorio** | `config.secreto()`, `.gitignore` | Claves en el código; `.env`, `*.db*`, `*.bak*`, logs, CVs, borradores o videos en el repo público | Ningún secreto en el código fuente; `git status` revisado antes de cada commit | Revisión en el commit `c33ce5e` |
-| 10 | **Exportaciones** | `utilidades.py` | Inyección de fórmulas en CSV/Excel (`=`, `+`, `-`, `@`) | Celdas escapadas | `prueba_panel.py` |
+| 10 | **Exportaciones** | `utilidades.py` | Inyección de fórmulas en CSV/Excel (`=`, `+`, `-`, `@`) | Celdas escapadas | `tests/prueba_panel.py` |
 
 **Fuera del alcance a propósito:**
 - No se hace OCR: un escaneo se rechaza y se pide el PDF digital.
@@ -176,13 +181,13 @@ El worker de alertas se puede construir **antes** de migrar, con un diseño que 
   - respeto de los límites de cada API;
   - horario silencioso según America/Lima.
 - **Sin cobro por alerta** mientras no se defina el modelo comercial. Si algún día se cobra, el cobro pasa por
-  `creditos.py` como cualquier otro servicio.
+  `backend/creditos.py` como cualquier otro servicio.
 
 ### 4.4 Fase 2: migración a PostgreSQL
 
 | Hoy (SQLite) | PostgreSQL | Notas |
 |---|---|---|
-| Triggers del libro mayor (`movimientos_no_update`, `movimientos_no_delete`, `movimientos_saldo_coherente`, `clientes_saldo_respaldado`, …) | Triggers `plpgsql` equivalentes **+** `REVOKE UPDATE, DELETE ON movimientos_creditos` al rol de la aplicación | Dos barreras: permisos y triggers. Se migran **antes** que los datos y se prueban con `prueba_creditos.py` adaptada |
+| Triggers del libro mayor (`movimientos_no_update`, `movimientos_no_delete`, `movimientos_saldo_coherente`, `clientes_saldo_respaldado`, …) | Triggers `plpgsql` equivalentes **+** `REVOKE UPDATE, DELETE ON movimientos_creditos` al rol de la aplicación | Dos barreras: permisos y triggers. Se migran **antes** que los datos y se prueban con `tests/prueba_creditos.py` adaptada |
 | `BEGIN IMMEDIATE` (bloqueo de toda la BD) | `SELECT … FROM clientes WHERE id = $1 FOR UPDATE` dentro de la transacción del movimiento (o `SERIALIZABLE` con reintento) | Bloqueo por cliente: dos clientes ya no se esperan entre sí |
 | Filtrado por `cliente_id` en cada consulta | **Row-Level Security** por `cliente_id` en `clientes`, `movimientos_creditos`, `entregables_cliente` | Defensa en profundidad si una consulta olvida el filtro |
 | Un solo usuario de archivo | Roles separados: `panel` (lectura y escritura vía funciones), `recolector` (solo tablas públicas), `alertas` (lectura de cruces + `alertas_enviadas`) | Mínimo privilegio |
@@ -190,10 +195,10 @@ El worker de alertas se puede construir **antes** de migrar, con un diseño que 
 | `CURRENT_TIMESTAMP` en texto UTC | `timestamptz` (UTC); la interfaz sigue en America/Lima | `utilidades.a_lima` no cambia |
 | `resumen_json` como TEXT | `jsonb` | Permite consultar alertas de la IA |
 | Cola implícita (subproceso + `threading.Lock`) | Tabla `trabajos` con `SELECT … FOR UPDATE SKIP LOCKED` | Varios workers sin pisarse; sin infraestructura extra (no hace falta Redis al inicio) |
-| Respaldo copiando `seace.db` | `pg_dump` diario + WAL archiving (recuperación a un punto en el tiempo) | Probar la restauración, no solo el respaldo |
+| Respaldo copiando `data/seace.db` | `pg_dump` diario + WAL archiving (recuperación a un punto en el tiempo) | Probar la restauración, no solo el respaldo |
 
 **Pasos de la migración:**
-1. Crear una capa de acceso: hoy el SQL vive en `database.py` y `creditos.py`, y debe quedarse ahí.
+1. Crear una capa de acceso: hoy el SQL vive en `backend/database.py` y `backend/creditos.py`, y debe quedarse ahí.
 2. Pasar la suite actual contra PostgreSQL en un contenedor de prueba.
 3. Exportar e importar con verificación por cliente: `verificar_cuadre` en cada uno y conteo de movimientos igual antes y después.
 4. Pasar un periodo en solo lectura y luego cambiar la conexión.

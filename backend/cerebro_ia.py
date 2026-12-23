@@ -16,9 +16,9 @@ import copy
 import json
 import re
 
-import config
-import privacidad_pii
-from utilidades import logger
+from backend import config
+from backend import privacidad_pii
+from backend.utilidades import logger
 
 MARCADOR_FIRMA = "[COMPLETAR / FIRMAR POR EL POSTOR]"
 NO_ESPECIFICADO = "NO ESPECIFICADO EN LAS BASES"

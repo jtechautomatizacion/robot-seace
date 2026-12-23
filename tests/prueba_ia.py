@@ -4,8 +4,8 @@ Cubre: anonimización PII (Ley 29733), validación de esquemas JSON, límites y 
 extracción de PDF, blindaje anti prompt-injection y la integración completa (modo simulado y modo
 "real" con cliente Anthropic falso), incluidos cobro, caché por hash y reembolsos.
 
-    python prueba_ia.py
-Usa una base y carpetas temporales: no toca seace.db ni las carpetas privadas reales.
+    python tests/prueba_ia.py
+Usa una base y carpetas temporales: no toca data/seace.db ni las carpetas privadas reales.
 """
 import copy
 import hashlib
@@ -23,13 +23,17 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
+_RAIZ = str(Path(__file__).resolve().parents[1])
+if _RAIZ not in sys.path:  # permite `python tests/prueba_ia.py` desde cualquier carpeta
+    sys.path.insert(0, _RAIZ)
+
 SANDBOX = Path(tempfile.mkdtemp(prefix="prueba_ia_"))
 os.environ.update({"MOCK_IA": "true", "DB_PATH": str(SANDBOX / "prueba.db"), "CLAUDE_MODEL_SONNET": "claude-sonnet-4-6"})
 os.environ.pop("ANTHROPIC_API_KEY", None)
 
-import config  # noqa: E402
+from backend import config  # noqa: E402
 
-config.BASE_DIR = SANDBOX
+config.DATA_DIR = SANDBOX
 config.DB_PATH = SANDBOX / "prueba.db"
 config.CARPETA_BORRADORES = SANDBOX / "borradores_clientes"
 config.CARPETA_CVS = SANDBOX / "cvs_privados"
@@ -42,14 +46,14 @@ import httpx  # noqa: E402
 import httpx2  # noqa: E402
 import pymupdf  # noqa: E402
 
-import archivos  # noqa: E402
-import cerebro_ia  # noqa: E402
-import creditos  # noqa: E402
-import database  # noqa: E402
-import lector_pdf  # noqa: E402
-import ocds  # noqa: E402
-import privacidad_pii  # noqa: E402
-import servicios  # noqa: E402
+from backend import archivos  # noqa: E402
+from backend import cerebro_ia  # noqa: E402
+from backend import creditos  # noqa: E402
+from backend import database  # noqa: E402
+from backend import lector_pdf  # noqa: E402
+from workers import ocds  # noqa: E402
+from backend import privacidad_pii  # noqa: E402
+from backend import servicios  # noqa: E402
 
 # =========================================================================== datos de prueba
 CV = """CURRICULUM VITAE

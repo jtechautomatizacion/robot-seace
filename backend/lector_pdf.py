@@ -24,7 +24,7 @@ from urllib.parse import urljoin, urlsplit
 
 import httpx
 
-import config
+from backend import config
 
 MAX_BYTES = 50 * 1024 * 1024
 TIMEOUT_SEGUNDOS = 45.0

@@ -26,15 +26,15 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import timedelta
 
-import archivos
-import cerebro_ia
-import config
-import creditos
-import database
-import lector_pdf
-import privacidad_pii
-from archivos import escribir_nuevo, nombre_seguro, ruta_en_carpeta_cliente
-from utilidades import a_datetime, a_lima, ahora_lima, logger
+from backend import archivos
+from backend import cerebro_ia
+from backend import config
+from backend import creditos
+from backend import database
+from backend import lector_pdf
+from backend import privacidad_pii
+from backend.archivos import escribir_nuevo, nombre_seguro, ruta_en_carpeta_cliente
+from backend.utilidades import a_datetime, a_lima, ahora_lima, logger
 
 COSTOS = {"ANALISIS_BASES": 1, "BORRADOR_WORD": 3}
 NOMBRES = {"ANALISIS_BASES": "Análisis de bases", "BORRADOR_WORD": "Borrador de propuesta (Word)"}
@@ -128,7 +128,8 @@ def recolector_en_ejecucion() -> bool:
 
 
 def ejecutar_recolector(paginas: int = 5, timeout: int = 900):
-    """Ejecuta recolector.py en un proceso aparte y va devolviendo (yield) las líneas de progreso.
+    """Ejecuta workers/recolector.py (python -m workers.recolector) en un proceso aparte y va devolviendo
+    (yield) las líneas de progreso.
     Solo se muestran líneas conocidas; el detalle técnico va a logs/panel.log.
     Al final devuelve (return) True/False según el resultado."""
     if not _recolector_lock.acquire(blocking=False):
@@ -137,7 +138,7 @@ def ejecutar_recolector(paginas: int = 5, timeout: int = 900):
     try:
         env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"}
         proc = subprocess.Popen(
-            [sys.executable, "-u", str(config.BASE_DIR / "recolector.py"), "--paginas", str(int(paginas))],
+            [sys.executable, "-u", "-m", "workers.recolector", "--paginas", str(int(paginas))],
             cwd=config.BASE_DIR, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),

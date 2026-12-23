@@ -1,9 +1,9 @@
 """prueba_panel.py - Prueba funcional del panel (Streamlit AppTest) en un entorno AISLADO.
 
-Usa una copia temporal de seace.db, carpetas temporales y una contraseña de prueba:
+Usa una copia temporal de data/seace.db, carpetas temporales y una contraseña de prueba:
 no toca la base real, ni el libro mayor real, ni las carpetas privadas reales.
 
-    python prueba_panel.py
+    python tests/prueba_panel.py
 """
 import hashlib
 import json
@@ -19,39 +19,44 @@ from types import SimpleNamespace
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-PROYECTO = Path(__file__).resolve().parent
+PROYECTO = Path(__file__).resolve().parents[1]  # raíz del proyecto (tests/..)
+if str(PROYECTO) not in sys.path:  # permite `python tests/prueba_panel.py` desde cualquier carpeta
+    sys.path.insert(0, str(PROYECTO))
+PANEL = PROYECTO / "frontend" / "panel_admin.py"
 SANDBOX = Path(tempfile.mkdtemp(prefix="prueba_panel_"))
 CLAVE = "clave-de-prueba-muy-segura-123"
 
 # El entorno debe fijarse ANTES de importar config (lee las variables al importarse).
+DB_REAL = PROYECTO / "data" / "seace.db"  # solo se LEE (copia por la API de backup) para tener licitaciones
 os.environ.update({"ADMIN_PANEL_PASSWORD": CLAVE, "MOCK_IA": "true", "DB_PATH": str(SANDBOX / "prueba.db")})
 os.environ.pop("ANTHROPIC_API_KEY", None)
 
-import config  # noqa: E402
+from backend import config  # noqa: E402
 
-config.BASE_DIR = SANDBOX
+config.DATA_DIR = SANDBOX
 config.DB_PATH = SANDBOX / "prueba.db"
 config.CARPETA_BORRADORES = SANDBOX / "borradores_clientes"
 config.CARPETA_CVS = SANDBOX / "cvs_privados"
 config.CARPETA_LOGS = SANDBOX / "logs"
 for carpeta in (config.CARPETA_BORRADORES, config.CARPETA_CVS):
     carpeta.mkdir()
-if (PROYECTO / "seace.db").exists():  # copia consistente de las licitaciones reales
-    with sqlite3.connect(PROYECTO / "seace.db") as origen, sqlite3.connect(config.DB_PATH) as destino:
+if DB_REAL.exists():  # copia consistente de las licitaciones reales
+    with sqlite3.connect(f"file:{DB_REAL.as_posix()}?mode=ro", uri=True) as origen, \
+            sqlite3.connect(config.DB_PATH) as destino:
         origen.backup(destino)
     destino.close()
     origen.close()
 
 from streamlit.testing.v1 import AppTest  # noqa: E402
 
-import archivos  # noqa: E402
-import auth  # noqa: E402
-import cerebro_ia  # noqa: E402
-import creditos  # noqa: E402
-import lector_pdf  # noqa: E402
-import database  # noqa: E402
-import servicios  # noqa: E402
-import utilidades  # noqa: E402
+from backend import archivos  # noqa: E402
+from backend import auth  # noqa: E402
+from backend import cerebro_ia  # noqa: E402
+from backend import creditos  # noqa: E402
+from backend import lector_pdf  # noqa: E402
+from backend import database  # noqa: E402
+from backend import servicios  # noqa: E402
+from backend import utilidades  # noqa: E402
 
 fallos = 0
 
@@ -142,7 +147,7 @@ def saldo(cid):
 
 def main():
     print(f"Sandbox: {SANDBOX}")
-    at = AppTest.from_file(str(PROYECTO / "panel_admin.py"), default_timeout=120)
+    at = AppTest.from_file(str(PANEL), default_timeout=120)
 
     print("\n1) Acceso")
     at.run()
@@ -153,7 +158,7 @@ def main():
     verificar(any("Demasiados intentos" in t for t in textos(at, "error")), "5 fallos => bloqueo temporal")
     at.run()
     verificar(at.button[0].disabled and len(at.sidebar.radio) == 0, "durante el bloqueo el botón Ingresar está deshabilitado")
-    nueva = AppTest.from_file(str(PROYECTO / "panel_admin.py"), default_timeout=120).run()
+    nueva = AppTest.from_file(str(PANEL), default_timeout=120).run()
     verificar(nueva.button[0].disabled, "una sesión NUEVA (otra pestaña) también queda bloqueada (contador global)")
     auth._global.update(fallos=0, bloqueado_hasta=0.0)  # simula que pasaron los 60 s
     at.session_state["_auth_bloqueado_hasta"] = 0.0

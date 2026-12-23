@@ -3,8 +3,8 @@
 Por defecto usa una base TEMPORAL (se borra al terminar), porque el libro mayor es inmutable:
 un cliente de prueba creado en seace.db quedaría ahí para siempre.
 
-    python prueba_creditos.py                 # base temporal
-    python prueba_creditos.py --db seace.db   # crea el cliente piloto en la base real (sin tests destructivos)
+    python tests/prueba_creditos.py                      # base temporal
+    python tests/prueba_creditos.py --db data/seace.db   # crea el cliente piloto en la base real (sin tests destructivos)
 """
 import argparse
 import sqlite3
@@ -16,9 +16,13 @@ from pathlib import Path
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-import creditos
-import database
-import ocds
+_RAIZ = str(Path(__file__).resolve().parents[1])
+if _RAIZ not in sys.path:  # permite `python tests/prueba_creditos.py` desde cualquier carpeta
+    sys.path.insert(0, _RAIZ)
+
+from backend import creditos
+from backend import database
+from workers import ocds
 
 LICITACION_PRUEBA = {"ocid": "ocds-prueba-0001", "tender": {"title": "PRUEBA-0001"},
                      "buyer": {"name": "ENTIDAD DE PRUEBA"}}

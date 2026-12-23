@@ -8,7 +8,7 @@ import unicodedata
 from datetime import datetime
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
-import config
+from backend import config
 
 MAX_PDF_BYTES = 10 * 1024 * 1024  # 10 MB
 _RESERVADOS_WINDOWS = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
@@ -80,7 +80,7 @@ def eliminar_archivo_cliente(base: Path, cliente_id: int, nombre: str) -> None:
 
 def leer_entregable(cliente_id: int, ruta_relativa: str) -> bytes:
     """Lee un entregable registrado en la BD, validando que esté en la carpeta del cliente dueño."""
-    ruta = config.ruta_dentro_de(config.BASE_DIR, ruta_relativa)
+    ruta = config.ruta_dentro_de(config.DATA_DIR, ruta_relativa)  # rutas guardadas relativas a data/
     carpeta = carpeta_cliente(config.CARPETA_BORRADORES, cliente_id)
     if ruta.parent != carpeta:
         raise ArchivoInvalidoError("El entregable no pertenece a este cliente.")

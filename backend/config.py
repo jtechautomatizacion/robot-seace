@@ -1,11 +1,16 @@
 """config.py - Configuración central. Los secretos se leen del entorno o de .env, nunca del código.
 
 Prioridad: variable de entorno real > archivo .env > valor por defecto (solo para valores no secretos).
+
+Rutas:
+    BASE_DIR  raíz del proyecto (backend/..): .env, .streamlit/ y paquetes frontend/backend/workers/tests.
+    DATA_DIR  datos privados, fuera del código: data/ por defecto (variable DATA_DIR).
+              Contiene seace.db, borradores_clientes/, cvs_privados/ y logs/ (todo ignorado por git).
 """
 import os
 from pathlib import Path
 
-BASE_DIR = Path(__file__).resolve().parent
+BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 class ConfiguracionError(RuntimeError):
@@ -34,10 +39,11 @@ def _ruta_proyecto(valor: str) -> Path:
 
 _cargar_env()
 
-DB_PATH = _ruta_proyecto(os.getenv("DB_PATH", "seace.db"))
-CARPETA_BORRADORES = BASE_DIR / "borradores_clientes"
-CARPETA_CVS = BASE_DIR / "cvs_privados"
-CARPETA_LOGS = BASE_DIR / "logs"
+DATA_DIR = _ruta_proyecto(os.getenv("DATA_DIR", "data"))
+DB_PATH = _ruta_proyecto(os.getenv("DB_PATH", "data/seace.db"))  # relativa a la raíz del proyecto
+CARPETA_BORRADORES = DATA_DIR / "borradores_clientes"
+CARPETA_CVS = DATA_DIR / "cvs_privados"
+CARPETA_LOGS = DATA_DIR / "logs"
 
 
 def _bool_env(nombre: str, por_defecto: bool = False) -> bool:

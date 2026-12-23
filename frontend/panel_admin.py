@@ -1,28 +1,34 @@
 """panel_admin.py - Panel administrativo interno (modelo Concierge SaaS).
 
-Ejecutar:
-    streamlit run panel_admin.py
+Ejecutar (desde la raíz del proyecto, para que se aplique .streamlit/config.toml):
+    streamlit run frontend/panel_admin.py
 
-Seguridad: login con ADMIN_PANEL_PASSWORD (auth.py), sin claves en el código, rutas de archivos
-validadas (archivos.py), errores internos solo en logs/panel.log y fechas en hora de Lima.
+Seguridad: login con ADMIN_PANEL_PASSWORD (backend/auth.py), sin claves en el código, rutas de archivos
+validadas (backend/archivos.py), errores internos solo en data/logs/panel.log y fechas en hora de Lima.
 """
 import sqlite3
+import sys
 from datetime import datetime
+from pathlib import Path
+
+_RAIZ = str(Path(__file__).resolve().parents[1])
+if _RAIZ not in sys.path:  # `streamlit run frontend/panel_admin.py` solo agrega frontend/ al path
+    sys.path.insert(0, _RAIZ)
 
 import pandas as pd
 import streamlit as st
 
 st.set_page_config(page_title="Panel SEACE - Administración", page_icon="📋", layout="wide")
 
-import archivos  # noqa: E402  (set_page_config debe ir primero)
-import auth  # noqa: E402
-import config  # noqa: E402
-import creditos  # noqa: E402
-import database  # noqa: E402
-import lector_pdf  # noqa: E402
-import privacidad_pii  # noqa: E402
-import servicios  # noqa: E402
-from utilidades import TZ_LIMA, a_csv, a_excel, a_lima, ahora_lima, logger, registrar_error  # noqa: E402
+from backend import archivos  # noqa: E402  (set_page_config debe ir primero)
+from backend import auth  # noqa: E402
+from backend import config  # noqa: E402
+from backend import creditos  # noqa: E402
+from backend import database  # noqa: E402
+from backend import lector_pdf  # noqa: E402
+from backend import privacidad_pii  # noqa: E402
+from backend import servicios  # noqa: E402
+from backend.utilidades import TZ_LIMA, a_csv, a_excel, a_lima, ahora_lima, logger, registrar_error  # noqa: E402
 
 MIME_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 

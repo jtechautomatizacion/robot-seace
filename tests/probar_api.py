@@ -9,7 +9,7 @@ Nota: https://oece.gob.pe es el sitio institucional (HTML), no expone datos OCDS
 Los datos en formato OCDS (tender, buyer, ...) salen de la plataforma de Contrataciones Abiertas.
 
 Uso:
-    python probar_api.py
+    python tests/probar_api.py
 """
 import sys
 

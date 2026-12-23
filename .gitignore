@@ -13,12 +13,19 @@
 # Respaldos de la base (seace.db.bak-AAAAMMDD-HHMMSS, *.bak, *.bak1…): contienen el libro mayor
 *.bak*
 
-# --- Archivos sensibles de clientes -----------------------------------------
-# Se ignora el contenido pero se conserva la carpeta (vía .gitkeep).
-borradores_clientes/*
-!borradores_clientes/.gitkeep
-cvs_privados/*
-!cvs_privados/.gitkeep
+# --- Datos privados: data/ se bloquea POR DEFECTO ----------------------------
+# Contiene seace.db, respaldos, logs, CVs y borradores de clientes. Solo se suben los .gitkeep
+# que conservan la estructura de carpetas; cualquier archivo nuevo en data/ queda fuera.
+data/*
+!data/borradores_clientes/
+data/borradores_clientes/*
+!data/borradores_clientes/.gitkeep
+!data/cvs_privados/
+data/cvs_privados/*
+!data/cvs_privados/.gitkeep
+# Ubicaciones antiguas (antes de la reorganización por capas), por si quedan copias locales
+/borradores_clientes/
+/cvs_privados/
 
 # --- Logs del panel (pueden contener rutas y detalles internos) ---------------
 logs/
